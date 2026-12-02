@@ -1,0 +1,43 @@
+{
+  "name": "traffic-flow-prediction",
+  "version": "1.0.0",
+  "description": "Traffic Flow Analysis & Forecasting System - React + NestJS + Rust",
+  "private": true,
+  "scripts": {
+    "start": "concurrently --kill-others-on-fail --prefix-colors cyan,magenta,yellow \"npm run start:core\" \"npm run start:gateway\" \"npm run start:client\"",
+    "start:core": "cd traffic-core && cargo run",
+    "start:gateway": "cd gateway && npm run start:dev",
+    "start:client": "cd client && npm run dev",
+    "install:all": "npm install && cd client && npm install && cd ../gateway && npm install && cd ../traffic-core && cargo build",
+    "build:all": "npm run build:client && npm run build:gateway && npm run build:core",
+    "build:client": "cd client && npm run build",
+    "build:gateway": "cd gateway && npm run build",
+    "build:core": "cd traffic-core && cargo build --release",
+    "test:all": "npm run test:client && npm run test:gateway && npm run test:core",
+    "test:client": "cd client && npm run test",
+    "test:gateway": "cd gateway && npm run test",
+    "test:core": "cd traffic-core && cargo test",
+    "migrate:gateway": "cd gateway && npm run migration:run",
+    "migrate:core": "cd traffic-core && sqlx migrate run",
+    "dev": "npm start",
+    "postinstall": "cd client && npm install && cd ../gateway && npm install"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "traffic",
+    "forecasting",
+    "react",
+    "nestjs",
+    "rust",
+    "mysql",
+    "typeorm",
+    "sqlx"
+  ],
+  "author": "",
+  "license": "MIT"
+}

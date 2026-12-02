@@ -1,0 +1,40 @@
+# Traffic Core Configuration
+
+[server]
+host = "0.0.0.0"
+port = 8080
+workers = 0
+request_timeout_secs = 30
+max_body_size_mb = 10
+
+[database]
+url = "mysql://traffic_user:traffic_pass@localhost:3306/traffic_data"
+max_connections = 20
+min_connections = 5
+acquire_timeout_secs = 10
+idle_timeout_secs = 600
+max_lifetime_secs = 1800
+
+[redis]
+url = "redis://localhost:6379"
+pool_size = 10
+connection_timeout_secs = 5
+
+[ml]
+model_dir = "./models"
+default_model = "arima_v1"
+inference_batch_size = 32
+use_gpu = false
+model_cache_size = 5
+
+[gateway]
+url = "http://localhost:3000"
+timeout_secs = 10
+sync_interval_secs = 300
+
+[logging]
+level = "info"
+format = "pretty"
+file_path = ""
+max_file_size_mb = 100
+max_files = 10

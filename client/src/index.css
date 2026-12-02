@@ -1,0 +1,117 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 216 20% 96%;
+    --foreground: 222 27% 12%;
+    --card: 0 0% 100%;
+    --card-foreground: 222.2 84% 4.9%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 222.2 84% 4.9%;
+    --primary: 224 74% 42%;
+    --primary-foreground: 210 40% 98%;
+    --secondary: 216 20% 91%;
+    --secondary-foreground: 222.2 47.4% 11.2%;
+    --muted: 216 17% 92%;
+    --muted-foreground: 218 16% 36%;
+    --accent: 222 42% 91%;
+    --accent-foreground: 222.2 47.4% 11.2%;
+    --destructive: 0 70% 42%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 218 15% 78%;
+    --input: 218 16% 57%;
+    --ring: 224 74% 42%;
+    --radius: 0;
+  }
+
+  .dark {
+    --background: 222 22% 10%;
+    --foreground: 216 22% 94%;
+    --card: 222 20% 13%;
+    --card-foreground: 210 40% 98%;
+    --popover: 222 20% 16%;
+    --popover-foreground: 210 40% 98%;
+    --primary: 216 93% 71%;
+    --primary-foreground: 224 36% 12%;
+    --secondary: 220 17% 21%;
+    --secondary-foreground: 210 40% 98%;
+    --muted: 220 16% 18%;
+    --muted-foreground: 217 16% 70%;
+    --accent: 220 25% 23%;
+    --accent-foreground: 210 40% 98%;
+    --destructive: 0 59% 43%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 219 16% 29%;
+    --input: 218 16% 45%;
+    --ring: 216 93% 71%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  .dark {
+    color-scheme: dark;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-family: "Segoe UI", system-ui, sans-serif;
+  }
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  @apply bg-muted;
+}
+
+::-webkit-scrollbar-thumb {
+  @apply bg-muted-foreground/30 rounded-none;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  @apply bg-muted-foreground/50;
+}
+
+/* Leaflet map styles */
+.leaflet-container {
+  @apply bg-muted;
+  height: 100%;
+  width: 100%;
+}
+
+/* Recharts tooltip */
+.recharts-tooltip-wrapper {
+  @apply bg-card text-card-foreground;
+}
+
+/* React Table */
+.rt-table {
+  @apply w-full;
+}
+
+.rt-thead {
+  @apply bg-muted;
+}
+
+.rt-th,
+.rt-td {
+  @apply px-4 py-3 text-left;
+}
+
+.rt-tr:hover {
+  @apply bg-muted/50;
+}
+
+/* Focus styles */
+*:focus-visible {
+  @apply outline-none ring-2 ring-ring ring-offset-2 ring-offset-background;
+}
