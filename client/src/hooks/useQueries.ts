@@ -98,7 +98,7 @@ export function useRequestForecast() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (data: ForecastRequest) => api.requestForecast(data),
-    onSuccess: () => {
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ['forecastHistory'] });
     },
   });

@@ -15,6 +15,7 @@ import { Plus,Search,RefreshCw,Edit,Trash2,MapPin,Loader2 } from 'lucide-react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
+import type { Station } from '../types';
 
 const stationSchema = z.object({
   externalId: z.string().min(1, 'Вкажіть зовнішній ідентифікатор').max(100, 'Щонайбільше 100 символів'),
@@ -22,8 +23,8 @@ const stationSchema = z.object({
   locationLat: z.number({ invalid_type_error: 'Вкажіть широту числом' }).min(-90, 'Широта має бути не меншою за −90°').max(90, 'Широта має бути не більшою за 90°'),
   locationLng: z.number({ invalid_type_error: 'Вкажіть довготу числом' }).min(-180, 'Довгота має бути не меншою за −180°').max(180, 'Довгота має бути не більшою за 180°'),
   roadType: z.string().optional(),
-  laneCount: z.number().min(1).max(20).optional(),
-  speedLimit: z.number().min(10).max(150).optional(),
+  laneCount: z.number().int().min(1).max(20).optional(),
+  speedLimit: z.number().int().min(10).max(150).optional(),
   sensorType: z.string().optional(),
   isActive: z.boolean().default(true),
 });
@@ -36,7 +37,7 @@ export function StationsPage() {
   const [search, setSearch] = useState('');
   const [activeOnly, setActiveOnly] = useState(true);
   const [dialogOpen, setDialogOpen] = useState(false);
-  const [editingStation, setEditingStation] = useState<any>(null);
+  const [editingStation, setEditingStation] = useState<Station | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
 
   const { data: stationsData, isLoading, error, refetch } = useStations(page, pageSize, activeOnly, search.trim());
@@ -67,12 +68,19 @@ export function StationsPage() {
   const totalPages = Math.ceil(total / pageSize);
 
   const onSubmit = async (data: StationForm) => {
+    const station = {
+      ...data,
+      roadType: data.roadType || null,
+      laneCount: data.laneCount ?? null,
+      speedLimit: data.speedLimit ?? null,
+      sensorType: data.sensorType || null,
+    };
     try {
       if (editingStation) {
-        await updateMutation.mutateAsync({ id: editingStation.id, data });
+        await updateMutation.mutateAsync({ id: editingStation.id, data: station });
         toast.success('Дані станції оновлено');
       } else {
-        await createMutation.mutateAsync(data);
+        await createMutation.mutateAsync(station);
         toast.success('Станцію створено');
       }
       setDialogOpen(false);
@@ -84,7 +92,7 @@ export function StationsPage() {
     }
   };
 
-  const handleEdit = (station: any) => {
+  const handleEdit = (station: Station) => {
     setEditingStation(station);
     reset({
       externalId: station.externalId,
@@ -92,8 +100,8 @@ export function StationsPage() {
       locationLat: station.locationLat,
       locationLng: station.locationLng,
       roadType: station.roadType || '',
-      laneCount: station.laneCount,
-      speedLimit: station.speedLimit,
+      laneCount: station.laneCount ?? undefined,
+      speedLimit: station.speedLimit ?? undefined,
       sensorType: station.sensorType || '',
       isActive: station.isActive,
     });
@@ -146,7 +154,7 @@ export function StationsPage() {
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-3xl font-bold tracking-tight">Станції</h1>
+          <h1 className="traffic-heading text-3xl font-bold">Станції</h1>
           <p className="text-muted-foreground mt-1">
             Керуйте станціями моніторингу дорожнього руху
           </p>
@@ -383,13 +391,14 @@ export function StationsPage() {
                 <div className="space-y-2">
                   <Label htmlFor="roadType">Тип дороги</Label>
                   <Select
-                    value={watch('roadType') || ''}
-                    onValueChange={(v) => setValue('roadType', v)}
+                    value={watch('roadType') || 'unspecified'}
+                    onValueChange={(v) => setValue('roadType', v === 'unspecified' ? '' : v)}
                   >
                     <SelectTrigger>
                       <SelectValue placeholder="Виберіть тип дороги" />
                     </SelectTrigger>
                     <SelectContent>
+                      <SelectItem value="unspecified">Не вказано</SelectItem>
                       <SelectItem value="urban">Міська дорога</SelectItem>
                       <SelectItem value="highway">Автомагістраль</SelectItem>
                       <SelectItem value="arterial">Магістральна вулиця</SelectItem>
@@ -423,13 +432,14 @@ export function StationsPage() {
               <div className="space-y-2">
                 <Label htmlFor="sensorType">Тип датчика</Label>
                 <Select
-                  value={watch('sensorType') || ''}
-                  onValueChange={(v) => setValue('sensorType', v)}
+                  value={watch('sensorType') || 'unspecified'}
+                  onValueChange={(v) => setValue('sensorType', v === 'unspecified' ? '' : v)}
                 >
                   <SelectTrigger>
                     <SelectValue placeholder="Виберіть тип датчика" />
                   </SelectTrigger>
                   <SelectContent>
+                    <SelectItem value="unspecified">Не вказано</SelectItem>
                     <SelectItem value="inductive_loop">Індукційна петля</SelectItem>
                     <SelectItem value="radar">Радар</SelectItem>
                     <SelectItem value="camera">Камера</SelectItem>

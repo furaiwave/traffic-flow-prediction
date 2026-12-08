@@ -1,746 +1,737 @@
-//! ML Engine for traffic forecasting
-//! 
-//! Supports multiple forecasting models:
-//! - ARIMA (via linfa)
-//! - Linear Regression (via linfa)
-//! - Random Forest (via SmartCore)
-//! - Simple statistical models (moving average, exponential smoothing)
+//! Forecasting engine for traffic flow
+//!
+//! Every model works on a regular [`TimeSeries`] and produces a multi-step point forecast.
+//! The engine scores models on held-out data (rolling-origin backtest over the requested
+//! horizon), can pick the most accurate one automatically, and derives prediction intervals
+//! from the backtest error.
+//!
+//! Models:
+//! - seasonal naive (baseline)
+//! - ARIMA(2,1,2) and seasonal ARIMA, estimated with the Hannan-Rissanen procedure
+//! - linear regression on trend and daily/weekly Fourier harmonics
+//! - moving average, Holt-Winters exponential smoothing
+//! - random forest on lagged and seasonal features (SmartCore)
 
 use std::collections::HashMap;
-use chrono::{Datelike, Timelike, Utc, Duration as ChronoDuration};
-use uuid::Uuid;
-use ndarray::{Array1, Array2, Axis};
-use linfa::prelude::*;
-use linfa_linear::LinearRegression;
+use std::f64::consts::PI;
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
 use smartcore::ensemble::random_forest_regressor::{RandomForestRegressor, RandomForestRegressorParameters};
 use smartcore::linalg::basic::matrix::DenseMatrix;
-use linfa_preprocessing::linear_scaling::LinearScaler;
-use serde::{Serialize, Deserialize};
-use tracing::{info, debug};
+use tracing::{debug, info};
 use crate::config::MlConfig;
-use crate::models::ModelType;
 use crate::error::{AppError, Result};
+use crate::models::{ForecastMetrics, ForecastPrediction, ModelInfo, ModelType};
+use crate::timeseries::TimeSeries;
 
+/// Pseudo model name: evaluate every model and use the most accurate one.
+pub const AUTO_MODEL: &str = "auto";
+pub const MODEL_VERSION: &str = "2.0";
+pub const MIN_POINTS: usize = 10;
+pub const MAX_INPUT_WINDOW_MINUTES: i32 = 129_600; // 90 days
+
+const BACKTEST_FOLDS: usize = 3;
+const MAX_BACKTEST_POINTS: usize = 600;
+const HORIZONS: [i32; 8] = [5, 15, 30, 60, 120, 240, 480, 1440];
+
+/// Accuracy of one model on held-out data.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ForecastInput {
-    pub station_id: Uuid,
-    pub historical_data: Vec<f64>,
-    pub horizon_minutes: i32,
+pub struct ModelScore {
     pub model_name: String,
+    pub mae: Option<f64>,
+    pub rmse: Option<f64>,
+    pub mape: Option<f64>,
+    pub smape: Option<f64>,
+    pub samples: usize,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ForecastOutput {
-    pub predictions: Vec<crate::models::ForecastPrediction>,
-    pub metrics: crate::models::ForecastMetrics,
-    pub model_name: String,
-    pub model_version: String,
+pub struct BacktestPoint {
+    pub time: DateTime<Utc>,
+    pub actual: f64,
+    pub predicted: f64,
+}
+
+/// How the reported accuracy was measured.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForecastEvaluation {
+    pub method: String,
+    pub folds: usize,
+    pub test_points_per_fold: usize,
+    pub step_minutes: i64,
+    pub holdout_start: DateTime<Utc>,
+    pub holdout_end: DateTime<Utc>,
+    pub auto_selected: bool,
+    pub models: Vec<ModelScore>,
+    /// Held-out actual values against the forecasts of the model that was used.
+    pub backtest: Vec<BacktestPoint>,
 }
 
 #[derive(Debug, Clone)]
-pub struct ModelInfo {
-    pub name: String,
-    pub version: String,
-    pub description: String,
-    pub model_type: ModelType,
-    pub supported_horizons: Vec<i32>,
-    pub min_input_window: i32,
-    pub max_input_window: i32,
-    pub requires_gpu: bool,
+pub struct ForecastOutput {
+    pub predictions: Vec<ForecastPrediction>,
+    pub metrics: ForecastMetrics,
+    pub model_name: String,
+    pub model_version: String,
+    pub evaluation: Option<ForecastEvaluation>,
+}
+
+/// A forecasting model: fit on `series`, predict the `steps` values that follow it.
+pub trait ForecastModel: Send + Sync {
+    fn info(&self) -> ModelInfo;
+    fn forecast(&self, series: &TimeSeries, steps: usize) -> Result<Vec<f64>>;
 }
 
 pub struct MlEngine {
     models: HashMap<String, Box<dyn ForecastModel>>,
 }
 
+struct Backtest {
+    score: ModelScore,
+    points: Vec<BacktestPoint>,
+}
+
 impl MlEngine {
     pub fn new(_config: MlConfig) -> Self {
-        let mut engine = Self {
-            models: HashMap::new(),
-        };
-        
-        engine.register_default_models();
-        engine
+        let models: Vec<Box<dyn ForecastModel>> = vec![
+            Box::new(SeasonalNaiveModel),
+            Box::new(ArimaModel),
+            Box::new(SarimaModel),
+            Box::new(LinearTrendModel),
+            Box::new(MovingAverageModel::new(5)),
+            Box::new(ExponentialSmoothingModel),
+            Box::new(RandomForestModel::new()),
+        ];
+        let models: HashMap<_, _> = models.into_iter().map(|model| (model.info().name, model)).collect();
+        info!("Registered {} ML models", models.len());
+        Self { models }
     }
-    
-    fn register_default_models(&mut self) {
-        // ARIMA-like model (using linear regression with lag features)
-        self.models.insert("arima_v1".to_string(), Box::new(ArimaModel::new()));
-        
-        // Linear regression with time features
-        self.models.insert("linear_v1".to_string(), Box::new(LinearTrendModel::new()));
-        
-        // Moving average
-        self.models.insert("moving_avg_v1".to_string(), Box::new(MovingAverageModel::new(5)));
-        
-        // Exponential smoothing
-        self.models.insert("exp_smoothing_v1".to_string(), Box::new(ExponentialSmoothingModel::new(0.3)));
-        
-        // Random Forest (if enough data)
-        self.models.insert("rf_v1".to_string(), Box::new(RandomForestModel::new()));
-        
-        info!("Registered {} ML models", self.models.len());
-    }
-    
-    pub fn get_available_models(&self) -> Vec<crate::models::ModelInfo> {
-        self.models.values().map(|m| m.info()).collect()
-    }
-    
-    pub async fn predict(&self, input: ForecastInput) -> Result<ForecastOutput> {
-        let model = self.models.get(&input.model_name)
-            .ok_or_else(|| AppError::ModelNotFound(input.model_name.clone()))?;
-        
-        debug!("Running forecast with model: {} for station: {}", input.model_name, input.station_id);
-        
-        let output = model.forecast(&input).await?;
-        
-        Ok(output)
-    }
-    
-    pub async fn train(&self, model_name: &str, training_data: &[f64], station_id: Uuid) -> Result<crate::models::ModelMetrics> {
-        let model = self.models.get(model_name)
-            .ok_or_else(|| AppError::ModelNotFound(model_name.to_string()))?;
-        
-        model.train(training_data, station_id).await
-    }
-}
 
-/// Trait for forecast models
-#[async_trait::async_trait]
-pub trait ForecastModel: Send + Sync {
-    fn info(&self) -> crate::models::ModelInfo;
-    async fn forecast(&self, input: &ForecastInput) -> Result<ForecastOutput>;
-    async fn train(&self, data: &[f64], station_id: Uuid) -> Result<crate::models::ModelMetrics>;
-}
-
-// ==================== ARIMA-like Model ====================
-
-pub struct ArimaModel {
-    order: (usize, usize, usize), // (p, d, q)
-}
-
-impl ArimaModel {
-    pub fn new() -> Self {
-        Self { order: (2, 1, 2) }
+    pub fn get_available_models(&self) -> Vec<ModelInfo> {
+        let mut models: Vec<_> = self.models.values().map(|model| model.info()).collect();
+        models.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        models
     }
-    
-    fn create_features(&self, data: &[f64]) -> (Array2<f64>, Array1<f64>) {
-        let p = self.order.0;
-        let n = data.len();
-        
-        if n <= p {
-            return (Array2::zeros((0, p)), Array1::zeros(0));
+
+    pub fn has_model(&self, name: &str) -> bool {
+        name == AUTO_MODEL || self.models.contains_key(name)
+    }
+
+    /// Forecasts `horizon_minutes` past the end of `series`.
+    ///
+    /// With `requested` set to `None` or [`AUTO_MODEL`] all models are backtested and the one with
+    /// the lowest mean absolute error is used. This is CPU-bound; call it from a blocking task.
+    pub fn forecast(&self, requested: Option<&str>, series: &TimeSeries, horizon_minutes: i32) -> Result<ForecastOutput> {
+        if !(5..=1440).contains(&horizon_minutes) {
+            return Err(AppError::BadRequest("Forecast horizon must be between 5 and 1440 minutes".into()));
         }
-        
-        let mut x = Array2::zeros((n - p, p));
-        let mut y = Array1::zeros(n - p);
-        
-        for i in 0..(n - p) {
-            for j in 0..p {
-                x[[i, j]] = data[i + j];
+        if series.values.iter().any(|value| !value.is_finite() || *value < 0.0) {
+            return Err(AppError::BadRequest("Historical vehicle counts must be finite and nonnegative".into()));
+        }
+        let auto = requested.map_or(true, |name| name == AUTO_MODEL);
+        if let Some(name) = requested.filter(|_| !auto) {
+            if !self.models.contains_key(name) {
+                return Err(AppError::ModelNotFound(name.to_string()));
             }
-            y[i] = data[i + p];
         }
-        
-        (x, y)
-    }
-}
+        let n = series.len();
+        if n < MIN_POINTS {
+            return Err(AppError::InsufficientData { required: MIN_POINTS, available: n });
+        }
 
-#[async_trait::async_trait]
-impl ForecastModel for ArimaModel {
-    fn info(&self) -> crate::models::ModelInfo {
-        crate::models::ModelInfo {
-            name: "arima_v1".to_string(),
-            version: "1.0".to_string(),
-            description: "ARIMA-style autoregressive model using linear regression on lagged values".to_string(),
-            model_type: ModelType::Arima,
-            supported_horizons: vec![5, 15, 30, 60, 120, 240, 480, 1440],
-            min_input_window: 30,
-            max_input_window: 10080,
-            requires_gpu: false,
-            metrics: None,
-        }
-    }
-    
-    async fn forecast(&self, input: &ForecastInput) -> Result<ForecastOutput> {
-        let data = &input.historical_data;
-        let horizon = input.horizon_minutes as usize;
-        
-        if data.len() < self.order.0 + 5 {
-            return Err(AppError::InsufficientData { required: self.order.0 + 5, available: data.len() });
-        }
-        
-        // Create features and train linear regression
-        let (x_train, y_train) = self.create_features(data);
-        
-        if x_train.nrows() == 0 {
-            return Err(AppError::InsufficientData { required: self.order.0 + 1, available: data.len() });
-        }
-        
-        // Train model
-        let model = LinearRegression::default()
-            .fit(&linfa::DatasetBase::new(x_train.view(), y_train.view()))
-            .map_err(|e| AppError::MlInference(format!("Training failed: {}", e)))?;
-        
-        // Generate predictions
-        let mut predictions = Vec::with_capacity(horizon);
-        let mut last_values: Vec<f64> = data[data.len() - self.order.0..].to_vec();
-        let now = Utc::now();
-        
-        for h in 0..horizon {
-            let x = Array1::from(last_values.clone());
-            let pred = model.predict(&x.insert_axis(Axis(0)))[0];
-            
-            // Ensure non-negative
-            let pred = pred.max(0.0);
-            
-            // Simple confidence interval (based on training residuals)
-            let residuals: Vec<f64> = (0..y_train.len())
-                .map(|i| y_train[i] - model.predict(&x_train.slice(ndarray::s![i, ..]).insert_axis(Axis(0)))[0])
-                .collect();
-            let std_dev = {
-                let mean = residuals.iter().sum::<f64>() / residuals.len() as f64;
-                let variance = residuals.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / residuals.len() as f64;
-                variance.sqrt().max(1.0)
-            };
-            
-            predictions.push(crate::models::ForecastPrediction {
-                time: now + ChronoDuration::minutes((h + 1) as i64),
-                vehicle_count: pred,
-                confidence_lower: Some((pred - 1.96 * std_dev).max(0.0)),
-                confidence_upper: Some(pred + 1.96 * std_dev),
-                avg_speed_kmh: None,
-                occupancy_percent: None,
-            });
-            
-            // Update last_values for next prediction
-            last_values.push(pred);
-            last_values.remove(0);
-        }
-        
-        // Calculate metrics on training data
-        let train_preds = model.predict(&x_train);
-        let mae = (0..y_train.len()).map(|i| (y_train[i] - train_preds[i]).abs()).sum::<f64>() / y_train.len() as f64;
-        let rmse = ((0..y_train.len()).map(|i| (y_train[i] - train_preds[i]).powi(2)).sum::<f64>() / y_train.len() as f64).sqrt();
-        let mape = (0..y_train.len()).map(|i| if y_train[i] != 0.0 { (y_train[i] - train_preds[i]).abs() / y_train[i] } else { 0.0 }).sum::<f64>() / y_train.len() as f64 * 100.0;
-        
-        Ok(ForecastOutput {
-            predictions,
-            metrics: crate::models::ForecastMetrics {
-                mae: Some(mae),
-                rmse: Some(rmse),
-                mape: Some(mape),
-                smape: None,
-                training_samples: Some(y_train.len() as i64),
-                last_trained_at: Some(Utc::now()),
-            },
-            model_name: "arima_v1".to_string(),
-            model_version: "1.0".to_string(),
-        })
-    }
-    
-    async fn train(&self, data: &[f64], station_id: Uuid) -> Result<crate::models::ModelMetrics> {
-        let input = ForecastInput {
-            station_id,
-            historical_data: data.to_vec(),
-            horizon_minutes: 60,
-            model_name: "arima_v1".to_string(),
+        let steps = ((horizon_minutes as f64 / series.step_minutes as f64).ceil() as usize).max(1);
+        let test_len = steps.min((n / 4).max(1));
+        let folds = ((n / 2) / test_len).clamp(1, BACKTEST_FOLDS);
+
+        let mut candidates: Vec<&str> = match requested.filter(|_| !auto) {
+            Some(name) => vec![name],
+            None => self.models.keys().map(String::as_str).collect(),
         };
-        
-        let output = self.forecast(&input).await?;
-        
-        Ok(crate::models::ModelMetrics {
-            model_name: "arima_v1".to_string(),
-            model_version: "1.0".to_string(),
-            station_id: Some(station_id),
-            evaluation_period_start: Utc::now() - ChronoDuration::days(7),
-            evaluation_period_end: Utc::now(),
-            mae: output.metrics.mae,
-            rmse: output.metrics.rmse,
-            mape: output.metrics.mape,
-            smape: output.metrics.smape,
-            sample_count: output.metrics.training_samples,
-            metadata: serde_json::json!({}),
-            created_at: Utc::now(),
-        })
-    }
-}
+        candidates.sort_unstable();
 
-// ==================== Linear Trend Model ====================
+        let backtests: Vec<Backtest> = std::thread::scope(|scope| {
+            let handles: Vec<_> = candidates
+                .iter()
+                .map(|name| scope.spawn(move || self.backtest(name, series, test_len, folds)))
+                .collect();
+            handles
+                .into_iter()
+                .zip(&candidates)
+                .map(|(handle, name)| {
+                    handle.join().unwrap_or_else(|_| Backtest {
+                        score: failed_score(name, "model evaluation crashed".into()),
+                        points: Vec::new(),
+                    })
+                })
+                .collect()
+        });
 
-pub struct LinearTrendModel;
+        let chosen = backtests
+            .iter()
+            .filter(|backtest| backtest.score.mae.is_some())
+            .min_by(|left, right| {
+                left.score.mae.partial_cmp(&right.score.mae).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .or(backtests.first())
+            .ok_or_else(|| AppError::MlInference("No forecasting models are registered".into()))?;
+        let model_name = chosen.score.model_name.clone();
+        debug!("Forecasting {} steps of {} min with model {}", steps, series.step_minutes, model_name);
 
-impl LinearTrendModel {
-    pub fn new() -> Self {
-        Self
-    }
-}
+        let model = self.models.get(&model_name).ok_or_else(|| AppError::ModelNotFound(model_name.clone()))?;
+        let values = sanitize(model.forecast(series, steps)?, steps)?;
 
-#[async_trait::async_trait]
-impl ForecastModel for LinearTrendModel {
-    fn info(&self) -> crate::models::ModelInfo {
-        crate::models::ModelInfo {
-            name: "linear_v1".to_string(),
-            version: "1.0".to_string(),
-            description: "Linear regression with time-based features (hour, day of week, trend)".to_string(),
-            model_type: ModelType::LinearRegression,
-            supported_horizons: vec![15, 30, 60, 120, 240, 480, 1440],
-            min_input_window: 60,
-            max_input_window: 10080,
-            requires_gpu: false,
-            metrics: None,
-        }
-    }
-    
-    async fn forecast(&self, input: &ForecastInput) -> Result<ForecastOutput> {
-        let data = &input.historical_data;
-        let horizon = input.horizon_minutes as usize;
-        let n = data.len();
-        
-        if n < 10 {
-            return Err(AppError::InsufficientData { required: 10, available: n });
-        }
-        
-        // Create time features
-        let mut x = Array2::zeros((n, 4)); // trend, hour_sin, hour_cos, dow_sin
-        let y = Array1::from_vec(data.to_vec());
-        
-        let now = Utc::now();
-        let start_time = now - ChronoDuration::minutes(n as i64);
-        
-        for i in 0..n {
-            let t = start_time + ChronoDuration::minutes(i as i64);
-            x[[i, 0]] = i as f64; // trend
-            x[[i, 1]] = (t.hour() as f64 * 2.0 * std::f64::consts::PI / 24.0).sin(); // hour sin
-            x[[i, 2]] = (t.hour() as f64 * 2.0 * std::f64::consts::PI / 24.0).cos(); // hour cos
-            x[[i, 3]] = (t.weekday().number_from_monday() as f64 * 2.0 * std::f64::consts::PI / 7.0).sin(); // dow sin
-        }
-        
-        // Standardize features
-        let dataset = Dataset::new(x, y.clone());
-        let scaler = LinearScaler::standard().fit(&dataset)
-            .map_err(|e| AppError::MlInference(format!("Scaler fit failed: {}", e)))?;
-        let scaled = scaler.transform(dataset);
-
-        // Train model
-        let model = LinearRegression::default()
-            .fit(&scaled)
-            .map_err(|e| AppError::MlInference(format!("Training failed: {}", e)))?;
-        
-        // Generate predictions
-        let mut predictions = Vec::with_capacity(horizon);
-        
-        for h in 0..horizon {
-            let future_time = now + ChronoDuration::minutes((h + 1) as i64);
-            let mut x_future = Array1::zeros(4);
-            x_future[0] = (n + h) as f64;
-            x_future[1] = (future_time.hour() as f64 * 2.0 * std::f64::consts::PI / 24.0).sin();
-            x_future[2] = (future_time.hour() as f64 * 2.0 * std::f64::consts::PI / 24.0).cos();
-            x_future[3] = (future_time.weekday().number_from_monday() as f64 * 2.0 * std::f64::consts::PI / 7.0).sin();
-            
-            let x_scaled = scaler.transform(x_future.insert_axis(Axis(0)));
-            
-            let pred = model.predict(&x_scaled)[0].max(0.0);
-            
-            predictions.push(crate::models::ForecastPrediction {
-                time: future_time,
-                vehicle_count: pred,
-                confidence_lower: Some(pred * 0.8),
-                confidence_upper: Some(pred * 1.2),
+        let end = series.time_at(n - 1);
+        let sigma = chosen.score.rmse;
+        let predictions = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| ForecastPrediction {
+                time: end + Duration::minutes(series.step_minutes * (i as i64 + 1)),
+                vehicle_count: *value,
+                confidence_lower: sigma.map(|sigma| (value - 1.96 * sigma).max(0.0)),
+                confidence_upper: sigma.map(|sigma| value + 1.96 * sigma),
                 avg_speed_kmh: None,
                 occupancy_percent: None,
-            });
-        }
-        
-        // Metrics
-        let train_preds = model.predict(scaled.records());
-        let mae = (0..n).map(|i| (y[i] - train_preds[i]).abs()).sum::<f64>() / n as f64;
-        let rmse = ((0..n).map(|i| (y[i] - train_preds[i]).powi(2)).sum::<f64>() / n as f64).sqrt();
-        
+            })
+            .collect();
+
+        let holdout = folds * test_len;
         Ok(ForecastOutput {
             predictions,
-            metrics: crate::models::ForecastMetrics {
-                mae: Some(mae),
-                rmse: Some(rmse),
-                mape: None,
-                smape: None,
+            metrics: ForecastMetrics {
+                mae: chosen.score.mae,
+                rmse: chosen.score.rmse,
+                mape: chosen.score.mape,
+                smape: chosen.score.smape,
                 training_samples: Some(n as i64),
                 last_trained_at: Some(Utc::now()),
             },
-            model_name: "linear_v1".to_string(),
-            model_version: "1.0".to_string(),
+            model_name,
+            model_version: MODEL_VERSION.to_string(),
+            evaluation: Some(ForecastEvaluation {
+                method: "rolling_origin_backtest".to_string(),
+                folds,
+                test_points_per_fold: test_len,
+                step_minutes: series.step_minutes,
+                holdout_start: series.time_at(n - holdout),
+                holdout_end: end,
+                auto_selected: auto,
+                backtest: chosen.points.iter().rev().take(MAX_BACKTEST_POINTS).rev().cloned().collect(),
+                models: backtests.into_iter().map(|backtest| backtest.score).collect(),
+            }),
         })
     }
-    
-    async fn train(&self, data: &[f64], station_id: Uuid) -> Result<crate::models::ModelMetrics> {
-        let input = ForecastInput {
-            station_id,
-            historical_data: data.to_vec(),
-            horizon_minutes: 60,
-            model_name: "linear_v1".to_string(),
-        };
-        
-        let output = self.forecast(&input).await?;
-        
-        Ok(crate::models::ModelMetrics {
-            model_name: "linear_v1".to_string(),
-            model_version: "1.0".to_string(),
-            station_id: Some(station_id),
-            evaluation_period_start: Utc::now() - ChronoDuration::days(7),
-            evaluation_period_end: Utc::now(),
-            mae: output.metrics.mae,
-            rmse: output.metrics.rmse,
-            mape: output.metrics.mape,
-            smape: output.metrics.smape,
-            sample_count: output.metrics.training_samples,
-            metadata: serde_json::json!({}),
-            created_at: Utc::now(),
-        })
+
+    /// Repeatedly cuts the last `test_len` points off the series, forecasts them from the
+    /// remaining history and compares with what was actually observed.
+    fn backtest(&self, name: &str, series: &TimeSeries, test_len: usize, folds: usize) -> Backtest {
+        let n = series.len();
+        let mut actual = Vec::with_capacity(folds * test_len);
+        let mut predicted = Vec::with_capacity(folds * test_len);
+        let result = self.models.get(name).ok_or_else(|| AppError::ModelNotFound(name.to_string())).and_then(|model| {
+            for fold in (1..=folds).rev() {
+                let train_len = n - fold * test_len;
+                let forecast = sanitize(model.forecast(&series.head(train_len), test_len)?, test_len)?;
+                actual.extend_from_slice(&series.values[train_len..train_len + test_len]);
+                predicted.extend(forecast);
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            return Backtest { score: failed_score(name, error.to_string()), points: Vec::new() };
+        }
+
+        let first = n - folds * test_len;
+        let points = actual
+            .iter()
+            .zip(&predicted)
+            .enumerate()
+            .map(|(i, (actual, predicted))| BacktestPoint {
+                time: series.time_at(first + i),
+                actual: *actual,
+                predicted: *predicted,
+            })
+            .collect();
+        let (mae, rmse, mape, smape) = error_metrics(&actual, &predicted);
+        Backtest {
+            score: ModelScore {
+                model_name: name.to_string(),
+                mae: Some(mae),
+                rmse: Some(rmse),
+                mape,
+                smape: Some(smape),
+                samples: actual.len(),
+                error: None,
+            },
+            points,
+        }
     }
 }
 
-// ==================== Moving Average Model ====================
+fn failed_score(name: &str, error: String) -> ModelScore {
+    ModelScore { model_name: name.to_string(), mae: None, rmse: None, mape: None, smape: None, samples: 0, error: Some(error) }
+}
 
+fn sanitize(values: Vec<f64>, steps: usize) -> Result<Vec<f64>> {
+    if values.len() != steps || values.iter().any(|value| !value.is_finite()) {
+        return Err(AppError::MlInference("Model produced an invalid forecast".into()));
+    }
+    Ok(values.into_iter().map(|value| value.max(0.0)).collect())
+}
+
+/// MAE, RMSE, MAPE (undefined when every actual value is zero) and sMAPE, the last two in percent.
+pub fn error_metrics(actual: &[f64], predicted: &[f64]) -> (f64, f64, Option<f64>, f64) {
+    let n = actual.len().max(1) as f64;
+    let (mut abs_sum, mut sq_sum, mut ape_sum, mut ape_count, mut sape_sum) = (0.0, 0.0, 0.0, 0usize, 0.0);
+    for (actual, predicted) in actual.iter().zip(predicted) {
+        let error = (actual - predicted).abs();
+        abs_sum += error;
+        sq_sum += error * error;
+        if *actual != 0.0 {
+            ape_sum += error / actual.abs();
+            ape_count += 1;
+        }
+        let scale = actual.abs() + predicted.abs();
+        if scale > 0.0 {
+            sape_sum += 2.0 * error / scale;
+        }
+    }
+    let mape = (ape_count > 0).then(|| ape_sum / ape_count as f64 * 100.0);
+    (abs_sum / n, (sq_sum / n).sqrt(), mape, sape_sum / n * 100.0)
+}
+
+fn model_info(name: &str, description: &str, model_type: ModelType, min_input_window: i32) -> ModelInfo {
+    ModelInfo {
+        name: name.to_string(),
+        version: MODEL_VERSION.to_string(),
+        description: description.to_string(),
+        model_type,
+        supported_horizons: HORIZONS.to_vec(),
+        min_input_window,
+        max_input_window: MAX_INPUT_WINDOW_MINUTES,
+        requires_gpu: false,
+        metrics: None,
+    }
+}
+
+/// Longest seasonal period (a week, else a day) that the history covers `cycles` times.
+fn seasonal_period(series: &TimeSeries, len: usize, cycles: usize) -> Option<usize> {
+    let day = series.steps_per_day();
+    if day < 2 {
+        return None;
+    }
+    [7 * day, day].into_iter().find(|period| len >= cycles * period)
+}
+
+/// Least squares with a tiny ridge term, so that collinear or constant features stay solvable.
+fn least_squares(rows: &[Vec<f64>], targets: &[f64]) -> Option<Vec<f64>> {
+    let width = rows.first()?.len();
+    let mut system = vec![vec![0.0; width + 1]; width];
+    for (row, target) in rows.iter().zip(targets) {
+        for i in 0..width {
+            for j in i..width {
+                system[i][j] += row[i] * row[j];
+            }
+            system[i][width] += row[i] * target;
+        }
+    }
+    let trace: f64 = (0..width).map(|i| system[i][i]).sum();
+    let ridge = 1e-8 * trace / width as f64 + 1e-12;
+    for i in 0..width {
+        system[i][i] += ridge;
+        for j in 0..i {
+            system[i][j] = system[j][i];
+        }
+    }
+
+    for column in 0..width {
+        let pivot = (column..width).max_by(|a, b| {
+            system[*a][column].abs().partial_cmp(&system[*b][column].abs()).unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+        if system[pivot][column].abs() < 1e-300 {
+            return None;
+        }
+        system.swap(column, pivot);
+        for row in column + 1..width {
+            let factor = system[row][column] / system[column][column];
+            for k in column..=width {
+                system[row][k] -= factor * system[column][k];
+            }
+        }
+    }
+    let mut solution = vec![0.0; width];
+    for row in (0..width).rev() {
+        let tail: f64 = (row + 1..width).map(|k| system[row][k] * solution[k]).sum();
+        solution[row] = (system[row][width] - tail) / system[row][row];
+    }
+    solution.iter().all(|value| value.is_finite()).then_some(solution)
+}
+
+// ==================== Seasonal naive ====================
+
+/// Repeats the value observed one season (a week, else a day) earlier.
+pub struct SeasonalNaiveModel;
+
+impl ForecastModel for SeasonalNaiveModel {
+    fn info(&self) -> ModelInfo {
+        model_info(
+            "seasonal_naive_v1",
+            "Seasonal naive baseline: repeats the value from the same time one week (or one day) earlier",
+            ModelType::SeasonalNaive,
+            10,
+        )
+    }
+
+    fn forecast(&self, series: &TimeSeries, steps: usize) -> Result<Vec<f64>> {
+        let n = series.len();
+        if n == 0 {
+            return Err(AppError::InsufficientData { required: 1, available: 0 });
+        }
+        let period = seasonal_period(series, n, 1).unwrap_or(1);
+        let mut extended = series.values.clone();
+        for _ in 0..steps {
+            extended.push(extended[extended.len() - period]);
+        }
+        Ok(extended.split_off(n))
+    }
+}
+
+// ==================== ARIMA ====================
+
+const AR_ORDER: usize = 2;
+const MA_ORDER: usize = 2;
+
+/// ARMA(p, q) forecast of a zero-mean series, estimated with the Hannan-Rissanen procedure:
+/// a long autoregression supplies the innovations, then the series is regressed on its own
+/// lags and on the lagged innovations.
+fn arma_forecast(series: &[f64], steps: usize) -> Vec<f64> {
+    let n = series.len();
+    let long_order = (n / 10).clamp(AR_ORDER + MA_ORDER, 24);
+    let start = long_order + MA_ORDER;
+    let fit = (n >= start + 20).then(|| {
+        let rows: Vec<Vec<f64>> = (long_order..n).map(|t| (1..=long_order).map(|lag| series[t - lag]).collect()).collect();
+        let long_ar = least_squares(&rows, &series[long_order..])?;
+        let mut innovations = vec![0.0; n];
+        for t in long_order..n {
+            innovations[t] = series[t] - (1..=long_order).map(|lag| long_ar[lag - 1] * series[t - lag]).sum::<f64>();
+        }
+
+        let rows: Vec<Vec<f64>> = (start..n)
+            .map(|t| {
+                (1..=AR_ORDER).map(|lag| series[t - lag]).chain((1..=MA_ORDER).map(|lag| innovations[t - lag])).collect()
+            })
+            .collect();
+        Some((least_squares(&rows, &series[start..])?, innovations))
+    });
+    let Some(Some((coefficients, mut innovations))) = fit else {
+        return vec![0.0; steps];
+    };
+
+    let bound = series.iter().fold(0.0f64, |max, value| max.max(value.abs()));
+    let mut extended = series.to_vec();
+    for _ in 0..steps {
+        let t = extended.len();
+        let ar: f64 = (1..=AR_ORDER).map(|lag| coefficients[lag - 1] * extended[t - lag]).sum();
+        let ma: f64 = (1..=MA_ORDER).map(|lag| coefficients[AR_ORDER + lag - 1] * innovations[t - lag]).sum();
+        extended.push((ar + ma).clamp(-bound, bound));
+        innovations.push(0.0);
+    }
+    extended.split_off(n)
+}
+
+/// ARIMA(2,1,2): ARMA(2,2) on the first differences.
+pub struct ArimaModel;
+
+impl ForecastModel for ArimaModel {
+    fn info(&self) -> ModelInfo {
+        model_info(
+            "arima_v1",
+            "ARIMA(2,1,2) estimated with the Hannan-Rissanen procedure",
+            ModelType::Arima,
+            30,
+        )
+    }
+
+    fn forecast(&self, series: &TimeSeries, steps: usize) -> Result<Vec<f64>> {
+        let values = &series.values;
+        if values.len() < 30 {
+            return Err(AppError::InsufficientData { required: 30, available: values.len() });
+        }
+        let differences: Vec<f64> = values.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let mut level = values[values.len() - 1];
+        Ok(arma_forecast(&differences, steps)
+            .into_iter()
+            .map(|difference| {
+                level += difference;
+                level
+            })
+            .collect())
+    }
+}
+
+/// Seasonal ARIMA(2,0,2)(0,1,0)s: ARMA(2,2) on the seasonal differences, s being a week or a day.
+pub struct SarimaModel;
+
+impl ForecastModel for SarimaModel {
+    fn info(&self) -> ModelInfo {
+        model_info(
+            "sarima_v1",
+            "Seasonal ARIMA(2,0,2)(0,1,0): ARMA on differences against the previous week (or day)",
+            ModelType::Sarima,
+            2880,
+        )
+    }
+
+    fn forecast(&self, series: &TimeSeries, steps: usize) -> Result<Vec<f64>> {
+        let values = &series.values;
+        let n = values.len();
+        let day = series.steps_per_day();
+        let period = [7 * day, day]
+            .into_iter()
+            .find(|period| day >= 2 && n >= 2 * period + 40)
+            .ok_or(AppError::InsufficientData { required: 2 * day + 40, available: n })?;
+
+        let differences: Vec<f64> = (period..n).map(|t| values[t] - values[t - period]).collect();
+        let mut extended = values.clone();
+        for difference in arma_forecast(&differences, steps) {
+            extended.push(extended[extended.len() - period] + difference);
+        }
+        Ok(extended.split_off(n))
+    }
+}
+
+// ==================== Linear regression ====================
+
+/// Linear trend plus daily and weekly Fourier harmonics computed from the real timestamps.
+pub struct LinearTrendModel;
+
+impl LinearTrendModel {
+    fn features(time: DateTime<Utc>, position: f64, daily: usize, weekly: usize) -> Vec<f64> {
+        let minutes = time.timestamp().div_euclid(60) as f64;
+        let mut row = vec![1.0, position];
+        for (period, harmonics) in [(1440.0, daily), (10080.0, weekly)] {
+            for k in 1..=harmonics {
+                let angle = 2.0 * PI * k as f64 * minutes / period;
+                row.push(angle.sin());
+                row.push(angle.cos());
+            }
+        }
+        row
+    }
+}
+
+impl ForecastModel for LinearTrendModel {
+    fn info(&self) -> ModelInfo {
+        model_info(
+            "linear_v1",
+            "Linear regression on trend with daily and weekly Fourier harmonics",
+            ModelType::LinearRegression,
+            60,
+        )
+    }
+
+    fn forecast(&self, series: &TimeSeries, steps: usize) -> Result<Vec<f64>> {
+        let n = series.len();
+        if n < MIN_POINTS {
+            return Err(AppError::InsufficientData { required: MIN_POINTS, available: n });
+        }
+        let day = series.steps_per_day();
+        let daily = if day < 8 { 0 } else if n >= 2 * day { 3 } else if n >= day { 1 } else { 0 };
+        let weekly = if day >= 2 && n >= 14 * day { 2 } else { 0 };
+
+        let row = |index: usize| Self::features(series.time_at(index), index as f64 / n as f64, daily, weekly);
+        let rows: Vec<Vec<f64>> = (0..n).map(row).collect();
+        let coefficients = least_squares(&rows, &series.values)
+            .ok_or_else(|| AppError::MlInference("Linear regression could not be fitted".into()))?;
+
+        Ok((n..n + steps)
+            .map(|index| row(index).iter().zip(&coefficients).map(|(x, c)| x * c).sum())
+            .collect())
+    }
+}
+
+// ==================== Moving average ====================
+
+/// Mean of the most recent observations, held constant over the horizon.
 pub struct MovingAverageModel {
     window: usize,
 }
 
 impl MovingAverageModel {
     pub fn new(window: usize) -> Self {
-        Self { window }
+        Self { window: window.max(1) }
     }
 }
 
-#[async_trait::async_trait]
 impl ForecastModel for MovingAverageModel {
-    fn info(&self) -> crate::models::ModelInfo {
-        crate::models::ModelInfo {
-            name: "moving_avg_v1".to_string(),
-            version: "1.0".to_string(),
-            description: format!("Simple moving average with window of {}", self.window),
-            model_type: ModelType::LinearRegression,
-            supported_horizons: vec![5, 15, 30, 60, 120],
-            min_input_window: self.window as i32 + 5,
-            max_input_window: 1440,
-            requires_gpu: false,
-            metrics: None,
-        }
+    fn info(&self) -> ModelInfo {
+        model_info(
+            "moving_avg_v1",
+            &format!("Moving average of the last {} observations (flat forecast)", self.window),
+            ModelType::MovingAverage,
+            10,
+        )
     }
-    
-    async fn forecast(&self, input: &ForecastInput) -> Result<ForecastOutput> {
-        let data = &input.historical_data;
-        let horizon = input.horizon_minutes as usize;
-        
-        if data.len() < self.window {
-            return Err(AppError::InsufficientData { required: self.window, available: data.len() });
+
+    fn forecast(&self, series: &TimeSeries, steps: usize) -> Result<Vec<f64>> {
+        let values = &series.values;
+        if values.len() < self.window {
+            return Err(AppError::InsufficientData { required: self.window, available: values.len() });
         }
-        
-        // Calculate moving average
-        let window_data = &data[data.len() - self.window..];
-        let avg = window_data.iter().sum::<f64>() / self.window as f64;
-        
-        // Calculate std for confidence
-        let variance = window_data.iter().map(|v| (v - avg).powi(2)).sum::<f64>() / self.window as f64;
-        let std_dev = variance.sqrt().max(1.0);
-        
-        let mut predictions = Vec::with_capacity(horizon);
-        let now = Utc::now();
-        
-        for h in 0..horizon {
-            predictions.push(crate::models::ForecastPrediction {
-                time: now + ChronoDuration::minutes((h + 1) as i64),
-                vehicle_count: avg,
-                confidence_lower: Some((avg - 1.96 * std_dev).max(0.0)),
-                confidence_upper: Some(avg + 1.96 * std_dev),
-                avg_speed_kmh: None,
-                occupancy_percent: None,
-            });
-        }
-        
-        // In-sample metrics
-        let mut mae_sum = 0.0;
-        let mut count = 0;
-        for i in self.window..data.len() {
-            let window = &data[i - self.window..i];
-            let pred = window.iter().sum::<f64>() / self.window as f64;
-            mae_sum += (data[i] - pred).abs();
-            count += 1;
-        }
-        
-        let mae = if count > 0 { mae_sum / count as f64 } else { 0.0 };
-        
-        Ok(ForecastOutput {
-            predictions,
-            metrics: crate::models::ForecastMetrics {
-                mae: Some(mae),
-                rmse: None,
-                mape: None,
-                smape: None,
-                training_samples: Some(count as i64),
-                last_trained_at: Some(Utc::now()),
-            },
-            model_name: "moving_avg_v1".to_string(),
-            model_version: "1.0".to_string(),
-        })
-    }
-    
-    async fn train(&self, data: &[f64], station_id: Uuid) -> Result<crate::models::ModelMetrics> {
-        let input = ForecastInput {
-            station_id,
-            historical_data: data.to_vec(),
-            horizon_minutes: 60,
-            model_name: "moving_avg_v1".to_string(),
-        };
-        
-        let output = self.forecast(&input).await?;
-        
-        Ok(crate::models::ModelMetrics {
-            model_name: "moving_avg_v1".to_string(),
-            model_version: "1.0".to_string(),
-            station_id: Some(station_id),
-            evaluation_period_start: Utc::now() - ChronoDuration::days(7),
-            evaluation_period_end: Utc::now(),
-            mae: output.metrics.mae,
-            rmse: output.metrics.rmse,
-            mape: output.metrics.mape,
-            smape: output.metrics.smape,
-            sample_count: output.metrics.training_samples,
-            metadata: serde_json::json!({}),
-            created_at: Utc::now(),
-        })
+        let mean = values[values.len() - self.window..].iter().sum::<f64>() / self.window as f64;
+        Ok(vec![mean; steps])
     }
 }
 
-// ==================== Exponential Smoothing Model ====================
+// ==================== Exponential smoothing ====================
 
-pub struct ExponentialSmoothingModel {
-    alpha: f64,
-}
+/// Holt-Winters additive smoothing with a daily season; simple exponential smoothing when the
+/// history is shorter than two days. Smoothing parameters minimise the one-step-ahead error.
+pub struct ExponentialSmoothingModel;
 
 impl ExponentialSmoothingModel {
-    pub fn new(alpha: f64) -> Self {
-        Self { alpha: alpha.clamp(0.0, 1.0) }
+    fn simple(values: &[f64], alpha: f64) -> (f64, f64) {
+        let mut level = values[0];
+        let mut sse = 0.0;
+        for value in &values[1..] {
+            sse += (value - level).powi(2);
+            level = alpha * value + (1.0 - alpha) * level;
+        }
+        (sse, level)
+    }
+
+    fn holt_winters(values: &[f64], period: usize, alpha: f64, gamma: f64) -> (f64, f64, Vec<f64>) {
+        let warmup = 2 * period;
+        let mut level = values[..warmup].iter().sum::<f64>() / warmup as f64;
+        let mut seasonal: Vec<f64> = (0..period).map(|i| (values[i] + values[i + period]) / 2.0 - level).collect();
+        let mut sse = 0.0;
+        for (t, value) in values.iter().enumerate().skip(warmup) {
+            let season = seasonal[t % period];
+            sse += (value - level - season).powi(2);
+            level = alpha * (value - season) + (1.0 - alpha) * level;
+            seasonal[t % period] = gamma * (value - level) + (1.0 - gamma) * season;
+        }
+        (sse, level, seasonal)
     }
 }
 
-#[async_trait::async_trait]
 impl ForecastModel for ExponentialSmoothingModel {
-    fn info(&self) -> crate::models::ModelInfo {
-        crate::models::ModelInfo {
-            name: "exp_smoothing_v1".to_string(),
-            version: "1.0".to_string(),
-            description: format!("Simple exponential smoothing with alpha={}", self.alpha),
-            model_type: ModelType::LinearRegression,
-            supported_horizons: vec![5, 15, 30, 60, 120, 240],
-            min_input_window: 5,
-            max_input_window: 1440,
-            requires_gpu: false,
-            metrics: None,
-        }
+    fn info(&self) -> ModelInfo {
+        model_info(
+            "exp_smoothing_v1",
+            "Holt-Winters additive exponential smoothing with a daily season (simple smoothing on short history)",
+            ModelType::ExponentialSmoothing,
+            10,
+        )
     }
-    
-    async fn forecast(&self, input: &ForecastInput) -> Result<ForecastOutput> {
-        let data = &input.historical_data;
-        let horizon = input.horizon_minutes as usize;
-        
-        if data.is_empty() {
-            return Err(AppError::InsufficientData { required: 1, available: 0 });
+
+    fn forecast(&self, series: &TimeSeries, steps: usize) -> Result<Vec<f64>> {
+        let values = &series.values;
+        let n = values.len();
+        if n < 2 {
+            return Err(AppError::InsufficientData { required: 2, available: n });
         }
-        
-        // Simple exponential smoothing
-        let mut smoothed = data[0];
-        let mut errors = Vec::new();
-        
-        for &value in data.iter().skip(1) {
-            let prev_smoothed = smoothed;
-            smoothed = self.alpha * value + (1.0 - self.alpha) * smoothed;
-            errors.push((value - prev_smoothed).abs());
+        let best = |left: &f64, right: &f64| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal);
+
+        let period = series.steps_per_day();
+        if period >= 2 && n > 2 * period {
+            let (_, level, seasonal) = [0.05, 0.1, 0.2, 0.4, 0.7]
+                .into_iter()
+                .flat_map(|alpha| [0.05, 0.15, 0.3].into_iter().map(move |gamma| (alpha, gamma)))
+                .map(|(alpha, gamma)| Self::holt_winters(values, period, alpha, gamma))
+                .min_by(|left, right| best(&left.0, &right.0))
+                .ok_or_else(|| AppError::MlInference("Exponential smoothing could not be fitted".into()))?;
+            return Ok((n..n + steps).map(|t| level + seasonal[t % period]).collect());
         }
-        
-        let mae = if !errors.is_empty() { errors.iter().sum::<f64>() / errors.len() as f64 } else { 0.0 };
-        let std_dev = {
-            let mean_err = errors.iter().sum::<f64>() / errors.len().max(1) as f64;
-            let var = errors.iter().map(|e| (e - mean_err).powi(2)).sum::<f64>() / errors.len().max(1) as f64;
-            var.sqrt().max(1.0)
-        };
-        
-        let mut predictions = Vec::with_capacity(horizon);
-        let now = Utc::now();
-        
-        for h in 0..horizon {
-            predictions.push(crate::models::ForecastPrediction {
-                time: now + ChronoDuration::minutes((h + 1) as i64),
-                vehicle_count: smoothed.max(0.0),
-                confidence_lower: Some((smoothed - 1.96 * std_dev).max(0.0)),
-                confidence_upper: Some(smoothed + 1.96 * std_dev),
-                avg_speed_kmh: None,
-                occupancy_percent: None,
-            });
-        }
-        
-        Ok(ForecastOutput {
-            predictions,
-            metrics: crate::models::ForecastMetrics {
-                mae: Some(mae),
-                rmse: None,
-                mape: None,
-                smape: None,
-                training_samples: Some(data.len() as i64),
-                last_trained_at: Some(Utc::now()),
-            },
-            model_name: "exp_smoothing_v1".to_string(),
-            model_version: "1.0".to_string(),
-        })
-    }
-    
-    async fn train(&self, data: &[f64], station_id: Uuid) -> Result<crate::models::ModelMetrics> {
-        let input = ForecastInput {
-            station_id,
-            historical_data: data.to_vec(),
-            horizon_minutes: 60,
-            model_name: "exp_smoothing_v1".to_string(),
-        };
-        
-        let output = self.forecast(&input).await?;
-        
-        Ok(crate::models::ModelMetrics {
-            model_name: "exp_smoothing_v1".to_string(),
-            model_version: "1.0".to_string(),
-            station_id: Some(station_id),
-            evaluation_period_start: Utc::now() - ChronoDuration::days(7),
-            evaluation_period_end: Utc::now(),
-            mae: output.metrics.mae,
-            rmse: output.metrics.rmse,
-            mape: output.metrics.mape,
-            smape: output.metrics.smape,
-            sample_count: output.metrics.training_samples,
-            metadata: serde_json::json!({}),
-            created_at: Utc::now(),
-        })
+
+        let (_, level) = [0.1, 0.2, 0.3, 0.5, 0.7, 0.9]
+            .into_iter()
+            .map(|alpha| Self::simple(values, alpha))
+            .min_by(|left, right| best(&left.0, &right.0))
+            .ok_or_else(|| AppError::MlInference("Exponential smoothing could not be fitted".into()))?;
+        Ok(vec![level; steps])
     }
 }
 
-// ==================== Random Forest Model ====================
+// ==================== Random forest ====================
 
+/// Random forest on recent lags, the values one day and one week earlier, and time of day.
+/// Multi-step forecasts are produced recursively.
 pub struct RandomForestModel {
     n_trees: usize,
     max_depth: u16,
+    lags: usize,
+    max_training_rows: usize,
 }
 
 impl RandomForestModel {
     pub fn new() -> Self {
-        Self {
-            n_trees: 100,
-            max_depth: 10,
-        }
+        Self { n_trees: 50, max_depth: 12, lags: 6, max_training_rows: 3000 }
+    }
+
+    fn features(&self, series: &TimeSeries, values: &[f64], t: usize, seasonal_lags: &[usize]) -> Vec<f64> {
+        let mut row: Vec<f64> = (1..=self.lags).map(|lag| values[t - lag]).collect();
+        row.extend(seasonal_lags.iter().map(|lag| values[t - lag]));
+        let angle = 2.0 * PI * series.time_at(t).timestamp().div_euclid(60) as f64 / 1440.0;
+        row.push(angle.sin());
+        row.push(angle.cos());
+        row
     }
 }
 
-#[async_trait::async_trait]
-impl ForecastModel for RandomForestModel {
-    fn info(&self) -> crate::models::ModelInfo {
-        crate::models::ModelInfo {
-            name: "rf_v1".to_string(),
-            version: "1.0".to_string(),
-            description: "Random Forest regressor with lag features".to_string(),
-            model_type: ModelType::RandomForest,
-            supported_horizons: vec![15, 30, 60, 120, 240, 480, 1440],
-            min_input_window: 50,
-            max_input_window: 10080,
-            requires_gpu: false,
-            metrics: None,
-        }
+impl Default for RandomForestModel {
+    fn default() -> Self {
+        Self::new()
     }
-    
-    async fn forecast(&self, input: &ForecastInput) -> Result<ForecastOutput> {
-        let data = &input.historical_data;
-        let horizon = input.horizon_minutes as usize;
-        let n = data.len();
-        let lag = 5; // Use 5 lags
-        
-        if n < lag + 10 {
-            return Err(AppError::InsufficientData { required: lag + 10, available: n });
+}
+
+impl ForecastModel for RandomForestModel {
+    fn info(&self) -> ModelInfo {
+        model_info(
+            "rf_v1",
+            "Random forest on recent lags, same time yesterday and last week, and time of day",
+            ModelType::RandomForest,
+            80,
+        )
+    }
+
+    fn forecast(&self, series: &TimeSeries, steps: usize) -> Result<Vec<f64>> {
+        let n = series.len();
+        let required = self.lags + 10;
+        if n < required {
+            return Err(AppError::InsufficientData { required, available: n });
         }
-        
-        let features = DenseMatrix::new(n - lag, lag, data.windows(lag).take(n - lag).flatten().copied().collect(), false)
+        let day = series.steps_per_day();
+        let seasonal_lags: Vec<usize> = [day, 7 * day]
+            .into_iter()
+            .filter(|lag| *lag > self.lags && n >= lag + 200)
+            .collect();
+        let max_lag = seasonal_lags.iter().copied().max().unwrap_or(0).max(self.lags);
+        let first = max_lag.max(n.saturating_sub(self.max_training_rows));
+
+        let rows: Vec<Vec<f64>> = (first..n).map(|t| self.features(series, &series.values, t, &seasonal_lags)).collect();
+        let width = rows[0].len();
+        let matrix = DenseMatrix::new(rows.len(), width, rows.into_iter().flatten().collect(), false)
             .map_err(|e| AppError::MlInference(format!("RF features: {}", e)))?;
-        let y = data[lag..].to_vec();
+        let targets = series.values[first..].to_vec();
         let params = RandomForestRegressorParameters::default()
             .with_n_trees(self.n_trees)
             .with_max_depth(self.max_depth)
-            .with_min_samples_leaf(5)
+            .with_min_samples_leaf(3)
             .with_seed(0);
-        let model = RandomForestRegressor::fit(&features, &y, params)
+        let model = RandomForestRegressor::fit(&matrix, &targets, params)
             .map_err(|e| AppError::MlInference(format!("RF training failed: {}", e)))?;
 
-        // Generate predictions
-        let mut predictions = Vec::with_capacity(horizon);
-        let mut last_values: Vec<f64> = data[data.len() - lag..].to_vec();
-        let now = Utc::now();
-        
-        for h in 0..horizon {
-            let x = DenseMatrix::new(1, lag, last_values.clone(), false)
+        let mut extended = series.values.clone();
+        for _ in 0..steps {
+            let row = self.features(series, &extended, extended.len(), &seasonal_lags);
+            let x = DenseMatrix::new(1, width, row, false)
                 .map_err(|e| AppError::MlInference(format!("RF features: {}", e)))?;
-            let pred = model.predict(&x)
-                .map_err(|e| AppError::MlInference(format!("RF prediction failed: {}", e)))?[0].max(0.0);
-            
-            predictions.push(crate::models::ForecastPrediction {
-                time: now + ChronoDuration::minutes((h + 1) as i64),
-                vehicle_count: pred,
-                confidence_lower: Some(pred * 0.7),
-                confidence_upper: Some(pred * 1.3),
-                avg_speed_kmh: None,
-                occupancy_percent: None,
-            });
-            
-            last_values.push(pred);
-            last_values.remove(0);
+            let prediction = model.predict(&x)
+                .map_err(|e| AppError::MlInference(format!("RF prediction failed: {}", e)))?[0];
+            extended.push(prediction.max(0.0));
         }
-        
-        // Metrics
-        let train_preds = model.predict(&features)
-            .map_err(|e| AppError::MlInference(format!("RF prediction failed: {}", e)))?;
-        let mae = (0..y.len()).map(|i| (y[i] - train_preds[i]).abs()).sum::<f64>() / y.len() as f64;
-        let rmse = ((0..y.len()).map(|i| (y[i] - train_preds[i]).powi(2)).sum::<f64>() / y.len() as f64).sqrt();
-        
-        Ok(ForecastOutput {
-            predictions,
-            metrics: crate::models::ForecastMetrics {
-                mae: Some(mae),
-                rmse: Some(rmse),
-                mape: None,
-                smape: None,
-                training_samples: Some(y.len() as i64),
-                last_trained_at: Some(Utc::now()),
-            },
-            model_name: "rf_v1".to_string(),
-            model_version: "1.0".to_string(),
-        })
-    }
-    
-    async fn train(&self, data: &[f64], station_id: Uuid) -> Result<crate::models::ModelMetrics> {
-        let input = ForecastInput {
-            station_id,
-            historical_data: data.to_vec(),
-            horizon_minutes: 60,
-            model_name: "rf_v1".to_string(),
-        };
-        
-        let output = self.forecast(&input).await?;
-        
-        Ok(crate::models::ModelMetrics {
-            model_name: "rf_v1".to_string(),
-            model_version: "1.0".to_string(),
-            station_id: Some(station_id),
-            evaluation_period_start: Utc::now() - ChronoDuration::days(7),
-            evaluation_period_end: Utc::now(),
-            mae: output.metrics.mae,
-            rmse: output.metrics.rmse,
-            mape: output.metrics.mape,
-            smape: output.metrics.smape,
-            sample_count: output.metrics.training_samples,
-            metadata: serde_json::json!({}),
-            created_at: Utc::now(),
-        })
+        Ok(extended.split_off(n))
     }
 }

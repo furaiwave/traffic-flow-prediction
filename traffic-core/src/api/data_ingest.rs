@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use validator::Validate;
 use crate::AppState;
 use crate::models::*;
-use crate::error::Result;
+use crate::error::{AppError, Result};
 
 #[derive(Debug, Deserialize)]
 pub struct DataQuery {
@@ -22,6 +22,7 @@ pub struct DataQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct AggregatedQuery {
+    pub station_id: Option<Uuid>,
     pub from: DateTime<Utc>,
     pub to: DateTime<Utc>,
 }
@@ -43,7 +44,11 @@ pub async fn get_station_data(
     Query(query): Query<DataQuery>,
 ) -> Result<Json<Vec<TrafficObservation>>> {
     let to = query.to.unwrap_or_else(Utc::now);
-    let from = query.from.unwrap_or_else(|| to - chrono::Duration::hours(24));
+    let from = match query.from {
+        Some(from) => from,
+        None => to.checked_sub_signed(chrono::Duration::hours(24))
+            .ok_or_else(|| AppError::BadRequest("Invalid date range".into()))?,
+    };
     let limit = query.limit.map(|l| l.min(10000).max(1));
     
     let data = state.traffic_service.get_station_data(station_id, from, to, limit).await?;
@@ -68,21 +73,22 @@ pub struct LatestQuery {
 
 /// GET /api/v1/data/aggregated/hourly
 pub async fn get_hourly_aggregated(
-    State(_state): State<AppState>,
-    Query(_query): Query<AggregatedQuery>,
+    State(state): State<AppState>,
+    Query(query): Query<AggregatedQuery>,
 ) -> Result<Json<Vec<HourlyAggregated>>> {
-    // In a real implementation, you'd get station_id from the query
-    // For now, return empty - would need station_id parameter
-    Ok(Json(vec![]))
+    let station_id = query.station_id
+        .ok_or_else(|| AppError::BadRequest("'station_id' is required".into()))?;
+    get_station_hourly_aggregated(State(state), Path(station_id), Query(query)).await
 }
 
 /// GET /api/v1/data/aggregated/daily
 pub async fn get_daily_aggregated(
-    State(_state): State<AppState>,
-    Query(_query): Query<AggregatedQuery>,
+    State(state): State<AppState>,
+    Query(query): Query<AggregatedQuery>,
 ) -> Result<Json<Vec<DailyAggregated>>> {
-    // Same as above - needs station_id
-    Ok(Json(vec![]))
+    let station_id = query.station_id
+        .ok_or_else(|| AppError::BadRequest("'station_id' is required".into()))?;
+    get_station_daily_aggregated(State(state), Path(station_id), Query(query)).await
 }
 
 /// GET /api/v1/data/station/:station_id/aggregated/hourly

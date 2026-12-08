@@ -1,7 +1,8 @@
-import { Controller, BadRequestException, DefaultValuePipe, ParseBoolPipe, ParseIntPipe, Get, Post, Patch, Delete, Param, Query, Body } from '@nestjs/common';
+import { Controller, BadRequestException, DefaultValuePipe, ParseBoolPipe, ParseIntPipe, ParseUUIDPipe, Get, Post, Patch, Delete, Param, Query, Body } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiQuery } from '@nestjs/swagger';
 
 import { TrafficService } from './traffic.service';
+import { CreateStationDto, UpdateStationDto } from './station.dto';
 
 @ApiTags('stations')
 @Controller('stations')
@@ -31,25 +32,25 @@ export class StationsController {
 
   @Get(':id')
   @ApiOperation({ summary: 'Get station by ID' })
-  async getStation(@Param('id') id: string) {
+  async getStation(@Param('id', ParseUUIDPipe) id: string) {
     return this.trafficService.getStation(id);
   }
 
   @Post()
   @ApiOperation({ summary: 'Create a new station' })
-  async createStation(@Body() body: any) {
+  async createStation(@Body() body: CreateStationDto) {
     return this.trafficService.createStation(body);
   }
 
   @Patch(':id')
   @ApiOperation({ summary: 'Update station' })
-  async updateStation(@Param('id') id: string, @Body() body: any) {
+  async updateStation(@Param('id', ParseUUIDPipe) id: string, @Body() body: UpdateStationDto) {
     return this.trafficService.updateStation(id, body);
   }
 
   @Delete(':id')
   @ApiOperation({ summary: 'Delete station' })
-  async deleteStation(@Param('id') id: string) {
+  async deleteStation(@Param('id', ParseUUIDPipe) id: string) {
     return this.trafficService.deleteStation(id);
   }
 }

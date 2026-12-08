@@ -19,11 +19,11 @@ export function Layout() {
   ];
 
   return (
-    <div className="min-h-screen bg-background">
+    <div className="traffic-shell min-h-screen bg-background">
       {/* Mobile sidebar backdrop */}
       {sidebarOpen && (
         <div
-          className="fixed inset-0 z-40 bg-black/50 lg:hidden"
+          className="fixed inset-0 z-40 bg-black/70 lg:hidden"
           onClick={() => setSidebarOpen(false)}
         />
       )}
@@ -39,7 +39,7 @@ export function Layout() {
       </aside>
 
       {/* Main content */}
-      <div className="lg:pl-64">
+      <div className="min-w-0 lg:pl-64">
         <Header
           sidebarOpen={sidebarOpen}
           onMenuClick={() => setSidebarOpen(true)}

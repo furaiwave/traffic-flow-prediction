@@ -99,7 +99,7 @@ export function StationDetailPage() {
             <Button variant="ghost" size="icon" asChild>
               <Link to="/stations"><ChevronLeft className="h-4 w-4" /></Link>
             </Button>
-            <h1 className="text-3xl font-bold tracking-tight">{station.name}</h1>
+            <h1 className="traffic-heading text-3xl font-bold">{station.name}</h1>
             <Badge variant={station.isActive ? 'default' : 'secondary'}>
               {station.isActive ? 'Активна' : 'Неактивна'}
             </Badge>
@@ -268,7 +268,7 @@ export function StationDetailPage() {
             data={stationDataQuery.data || []}
             key="vehicle_count"
             label="Транспортні засоби"
-            color="hsl(var(--primary))"
+            color="hsl(var(--signal))"
             formatValue={(v) => v.toLocaleString('uk-UA')}
           />
         </TabsContent>
@@ -278,7 +278,7 @@ export function StationDetailPage() {
             data={stationDataQuery.data || []}
             key="avg_speed_kmh"
             label="Швидкість (км/год)"
-            color="hsl(var(--secondary))"
+            color="hsl(var(--chart-speed))"
             formatValue={(v) => v.toLocaleString('uk-UA', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}
           />
         </TabsContent>
@@ -288,7 +288,7 @@ export function StationDetailPage() {
             data={stationDataQuery.data || []}
             key="occupancy_percent"
             label="Зайнятість (%)"
-            color="hsl(var(--accent))"
+            color="hsl(var(--chart-occupancy))"
             formatValue={(v) => v.toLocaleString('uk-UA', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}
           />
         </TabsContent>

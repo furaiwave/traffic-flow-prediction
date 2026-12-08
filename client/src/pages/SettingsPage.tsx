@@ -40,7 +40,7 @@ export function SettingsPage() {
     <div className="space-y-6">
       {/* Header */}
       <div>
-        <h1 className="text-3xl font-bold tracking-tight">Налаштування</h1>
+        <h1 className="traffic-heading text-3xl font-bold">Налаштування</h1>
         <p className="text-muted-foreground mt-1">
           Налаштуйте вигляд і роботу застосунку
         </p>

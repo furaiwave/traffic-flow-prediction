@@ -78,20 +78,26 @@ impl StationService {
 /// Traffic data service
 pub struct TrafficService {
     repo: TrafficRepo,
+    station_repo: StationRepo,
 }
 
 impl TrafficService {
     pub fn new(pool: DatabasePool) -> Self {
-        Self { repo: TrafficRepo::new(pool) }
+        Self {
+            repo: TrafficRepo::new(pool.clone()),
+            station_repo: StationRepo::new(pool),
+        }
     }
-    
+
+    async fn get_station(&self, id: Uuid) -> Result<Station> {
+        self.station_repo.get_by_id(id).await?.ok_or(AppError::StationNotFound(id))
+    }
+
     pub async fn ingest_batch(&self, station_id: Uuid, observations: Vec<IngestObservationWithTime>) -> Result<IngestResponse> {
-        // Verify station exists
-        // In production, you might want to check station_service.get_by_id(station_id).await?;
-        
         for obs in &observations {
             obs.validate()?;
         }
+        self.get_station(station_id).await?;
         
         self.repo.ingest_batch(station_id, observations).await
     }
@@ -194,10 +200,18 @@ impl ForecastService {
     }
     
     pub async fn create_forecast(&self, req: CreateForecastRequest) -> Result<ForecastResponse> {
+        self.create_forecast_for_request(req, None).await
+    }
+
+    async fn create_forecast_for_request(
+        &self,
+        req: CreateForecastRequest,
+        request_id: Option<Uuid>,
+    ) -> Result<ForecastResponse> {
         req.validate()?;
         
         let model_name = req.model_name.unwrap_or_else(|| self.config.ml.default_model.clone());
-        let model_version = "v1".to_string(); // In production, fetch from model registry
+        let station = self.traffic_service.get_station(req.station_id).await?;
         
         let input_window = req.input_window_minutes.unwrap_or(60 * 24); // Default 24 hours
         
@@ -218,7 +232,8 @@ impl ForecastService {
         let output = self.ml_engine.predict(input).await?;
         
         // Get station name for response
-        let station_name = None; // Would fetch from station service
+        let station_name = Some(station.name);
+        let model_version = output.model_version;
         
         // Create forecast record
         let forecast_id = Uuid::new_v4();
@@ -230,7 +245,7 @@ impl ForecastService {
         
         let forecast = Forecast {
             id: forecast_id,
-            request_id: None,
+            request_id,
             station_id: req.station_id,
             model_name: model_name.clone(),
             model_version: model_version.clone(),
@@ -242,7 +257,7 @@ impl ForecastService {
             expires_at: Some(expires_at),
         };
         
-        self.repo.create(&forecast).await?;
+        let saved = self.repo.create(&forecast).await?;
         
         Ok(ForecastResponse {
             id: forecast_id,
@@ -254,7 +269,7 @@ impl ForecastService {
             input_window_minutes: input_window,
             predictions: output.predictions,
             metrics: output.metrics,
-            created_at: now,
+            created_at: saved.created_at,
         })
     }
     
@@ -268,7 +283,8 @@ impl ForecastService {
         Ok(ForecastResponse {
             id: forecast.id,
             station_id: forecast.station_id,
-            station_name: None,
+            station_name: self.traffic_service.station_repo.get_by_id(forecast.station_id)
+                .await?.map(|station| station.name),
             model_name: forecast.model_name,
             model_version: forecast.model_version,
             forecast_horizon_minutes: forecast.forecast_horizon_minutes,
@@ -308,11 +324,6 @@ impl ForecastService {
             input_window_minutes: None,
         };
         
-        let response = self.create_forecast(create_req).await?;
-        
-        // Update with request_id
-        // In production, you'd update the forecast record with request_id
-        
-        Ok(response)
+        self.create_forecast_for_request(create_req, Some(req.request_id)).await
     }
 }

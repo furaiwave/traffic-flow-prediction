@@ -276,6 +276,10 @@ pub struct ModelInfo {
 #[serde(rename_all = "snake_case")]
 pub enum ModelType {
     Arima,
+    Sarima,
+    SeasonalNaive,
+    MovingAverage,
+    ExponentialSmoothing,
     Prophet,
     Lstm,
     Transformer,
@@ -318,7 +322,46 @@ pub struct GatewayStation {
     pub road_type: Option<String>,
     pub lane_count: Option<i32>,
     pub speed_limit: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_sensor_type", skip_serializing_if = "Option::is_none")]
+    pub sensor_type: Option<Option<String>>,
     pub is_active: bool,
+}
+
+fn deserialize_sensor_type<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GatewayStation;
+    use serde_json::json;
+
+    #[test]
+    fn station_sync_distinguishes_missing_sensor_type_from_clear() {
+        let mut payload = json!({
+            "id": "d743066a-7d5c-408c-950c-da76f2eac78c",
+            "external_id": "station-1",
+            "name": "Station 1",
+            "location_lat": 50.45,
+            "location_lng": 30.52,
+            "is_active": true,
+        });
+
+        let legacy: GatewayStation = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(legacy.sensor_type, None);
+        assert!(serde_json::to_value(legacy).unwrap().get("sensor_type").is_none());
+
+        payload["sensor_type"] = json!(null);
+        let cleared: GatewayStation = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(cleared.sensor_type, Some(None));
+
+        payload["sensor_type"] = json!("radar");
+        let updated: GatewayStation = serde_json::from_value(payload).unwrap();
+        assert_eq!(updated.sensor_type, Some(Some("radar".into())));
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,8 +1,9 @@
-import { Injectable, NotFoundException, BadRequestException, Inject } from '@nestjs/common';
-import { Repository } from 'typeorm';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, Inject } from '@nestjs/common';
+import { QueryFailedError, Repository } from 'typeorm';
+import { CreateStationDto, UpdateStationDto } from './station.dto';
 import { TrafficStation } from '../entities/traffic-station.entity';
 import { ForecastRequest } from '../entities/forecast-request.entity';
-import { CoreClientService, CoreStation, CoreForecastResponse } from '../common/core-client/core-client.service';
+import { CoreClientService, CoreForecastResponse } from '../common/core-client/core-client.service';
 
 @Injectable()
 export class TrafficService {
@@ -15,25 +16,36 @@ export class TrafficService {
   ) {}
 
   async syncStations(): Promise<{ synced: number }> {
-    try {
-      const coreStations = await this.coreClient.listStations(0, 1000, true);
-      
-      const stations = coreStations.stations.map(s => ({
-        id: s.id,
-        external_id: s.external_id,
-        name: s.name,
-        location_lat: s.location_lat,
-        location_lng: s.location_lng,
-        road_type: s.road_type,
-        lane_count: s.lane_count,
-        speed_limit: s.speed_limit,
-        is_active: s.is_active,
-      }));
+    let synced = 0;
+    const pageSize = 100;
+    for (let page = 0; ; page++) {
+      const { stations, total } = await this.coreClient.listStations(page, pageSize, false);
+      if (stations.length === 0) break;
 
-      return this.coreClient.syncStations(stations);
-    } catch (error) {
-      throw new BadRequestException(`Failed to sync stations: ${error.message}`);
+      const [insert, parameters] = this.stationRepository.createQueryBuilder()
+        .insert()
+        .values(stations.map(s => ({
+          id: s.id,
+          externalId: s.external_id,
+          name: s.name,
+          locationLat: s.location_lat,
+          locationLng: s.location_lng,
+          roadType: s.road_type,
+          laneCount: s.lane_count,
+          speedLimit: s.speed_limit,
+          sensorType: s.sensor_type,
+          isActive: s.is_active,
+          metadata: s.metadata ?? {},
+        })))
+        .getQueryAndParameters();
+      await this.stationRepository.query(
+        `${insert} ON DUPLICATE KEY UPDATE external_id = traffic_stations.external_id`,
+        parameters,
+      );
+      synced += stations.length;
+      if ((page + 1) * pageSize >= total) break;
     }
+    return { synced };
   }
 
   async getStations(page = 0, pageSize = 20, activeOnly = true, search = '') {
@@ -67,18 +79,30 @@ export class TrafficService {
     return station;
   }
 
-  async createStation(data: Partial<CoreStation>) {
-    const station = this.stationRepository.create(data);
-    return this.stationRepository.save(station);
+  async createStation(data: CreateStationDto) {
+    try {
+      return await this.stationRepository.save(this.stationRepository.create(data));
+    } catch (error) {
+      this.rethrowStationWriteError(error);
+    }
   }
 
-  async updateStation(id: string, data: Partial<CoreStation>) {
-    const station = await this.stationRepository.findOne({ where: { id } });
-    if (!station) {
-      throw new NotFoundException('Station not found');
+  async updateStation(id: string, data: UpdateStationDto) {
+    try {
+      if (Object.values(data).some(value => value !== undefined)) {
+        await this.stationRepository.update(id, this.stationRepository.create(data));
+      }
+    } catch (error) {
+      this.rethrowStationWriteError(error);
     }
-    Object.assign(station, data);
-    return this.stationRepository.save(station);
+    return this.getStation(id);
+  }
+
+  private rethrowStationWriteError(error: unknown): never {
+    if (error instanceof QueryFailedError && error.driverError.code === 'ER_DUP_ENTRY') {
+      throw new ConflictException('A station with this external ID already exists');
+    }
+    throw error;
   }
 
   async deleteStation(id: string) {
@@ -151,6 +175,7 @@ export class TrafficService {
       road_type: station.roadType,
       lane_count: station.laneCount,
       speed_limit: station.speedLimit,
+      sensor_type: station.sensorType,
       is_active: station.isActive,
     }]);
   }
@@ -170,7 +195,7 @@ export class TrafficService {
 
   async getForecastHistory(page = 0, pageSize = 20) {
     const [requests, total] = await this.forecastRequestRepository.findAndCount({
-      order: { createdAt: 'DESC' },
+      order: { createdAt: 'DESC', id: 'ASC' },
       skip: page * pageSize,
       take: pageSize,
       relations: ['station'],
@@ -188,6 +213,7 @@ export class TrafficService {
   }
 
   async getStationData(stationId: string, from: Date, to: Date, limit?: number) {
+    this.validateDateRange(from, to);
     return this.coreClient.getStationData(stationId, from.toISOString(), to.toISOString(), limit);
   }
 
@@ -196,10 +222,18 @@ export class TrafficService {
   }
 
   async getHourlyAggregated(stationId: string, from: Date, to: Date) {
+    this.validateDateRange(from, to);
     return this.coreClient.getHourlyAggregated(stationId, from.toISOString(), to.toISOString());
   }
 
   async getDailyAggregated(stationId: string, from: Date, to: Date) {
+    this.validateDateRange(from, to);
     return this.coreClient.getDailyAggregated(stationId, from.toISOString(), to.toISOString());
+  }
+
+  private validateDateRange(from: Date, to: Date) {
+    if (!(from.getTime() < to.getTime())) {
+      throw new BadRequestException('Provide valid dates with from before to');
+    }
   }
 }

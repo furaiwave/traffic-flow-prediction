@@ -35,14 +35,17 @@ export class TrafficStation {
   @Column({ name: 'location_lng', type: 'decimal', precision: 11, scale: 8, transformer: coordinateTransformer })
   locationLng: number;
 
-  @Column({ name: 'road_type', length: 50, nullable: true })
-  roadType: string;
+  @Column({ name: 'road_type', type: 'varchar', length: 50, nullable: true })
+  roadType: string | null;
 
-  @Column({ name: 'lane_count', nullable: true })
-  laneCount: number;
+  @Column({ name: 'lane_count', type: 'int', nullable: true })
+  laneCount: number | null;
 
-  @Column({ name: 'speed_limit', nullable: true })
-  speedLimit: number;
+  @Column({ name: 'speed_limit', type: 'int', nullable: true })
+  speedLimit: number | null;
+
+  @Column({ name: 'sensor_type', type: 'varchar', length: 50, nullable: true })
+  sensorType: string | null;
 
   @Column({ name: 'is_active', default: true })
   isActive: boolean;

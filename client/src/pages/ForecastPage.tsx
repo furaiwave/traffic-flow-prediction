@@ -3,7 +3,7 @@ import { getApiErrorMessage } from '../lib/utils';
 import { forecastStatusLabels, modelTypeLabels, modelNameLabels } from '../lib/labels';
 import { useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { useStations,useModels,useRequestForecast,useForecastRequest } from '../hooks/useQueries';
+import { useStations,useStation,useModels,useRequestForecast,useForecastRequest } from '../hooks/useQueries';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
@@ -20,38 +20,45 @@ import { XAxis,YAxis,CartesianGrid,Tooltip,ResponsiveContainer,AreaChart,Area } 
 export function ForecastPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const currentForecastId = searchParams.get('request');
-  const preSelectedStation = searchParams.get('station');
+  const stationId = searchParams.get('station') ?? '';
   
   const [formData, setFormData] = useState({
-    stationId: preSelectedStation || '',
-    forecastHorizonMinutes: 60,
+    forecastHorizonMinutes: '60',
     modelName: '',
   });
+  const [stationPage, setStationPage] = useState(0);
+  const stationPageSize = 20;
   
   const activeTab = currentForecastId ? 'results' : 'create';
 
-  const { data: stationsData } = useStations(0, 100, true);
-  const { data: modelsData } = useModels();
+  const stationsQuery = useStations(stationPage, stationPageSize, true);
+  const { data: stationsData } = stationsQuery;
+  const modelsQuery = useModels();
   const requestForecastMutation = useRequestForecast();
   
   const forecastQuery = useForecastRequest(currentForecastId || '');
 
-  const stations = stationsData?.stations || [];
-  const models = modelsData || [];
+  const stations = stationsData?.stations ?? [];
+  const stationOnPage = stations.find(station => station.id === stationId);
+  const selectedStationQuery = useStation(stationOnPage || currentForecastId ? '' : stationId);
+  const selectedStation = stationOnPage ?? selectedStationQuery.data;
+  const stationOptions = selectedStation && !stationOnPage ? [selectedStation, ...stations] : stations;
+  const models = modelsQuery.data ?? [];
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.stationId) {
+    if (requestForecastMutation.isPending) return;
+    if (!selectedStation) {
       toast.error('Виберіть станцію');
       return;
     }
     try {
       const result = await requestForecastMutation.mutateAsync({
-        stationId: formData.stationId,
-        forecastHorizonMinutes: formData.forecastHorizonMinutes,
+        stationId: selectedStation.id,
+        forecastHorizonMinutes: Number(formData.forecastHorizonMinutes),
         modelName: formData.modelName || undefined,
       });
-      setSearchParams({ request: result.requestId });
+      setSearchParams({ request: result.requestId, station: selectedStation.id });
       toast.success('Запит на прогноз надіслано');
     } catch (error: any) {
       toast.error(getApiErrorMessage(error, 'Не вдалося надіслати запит на прогноз'));
@@ -59,7 +66,8 @@ export function ForecastPage() {
   };
 
   const handleNewForecast = () => {
-    setSearchParams(formData.stationId ? { station: formData.stationId } : {});
+    const nextStationId = forecastQuery.data?.stationId ?? stationId;
+    setSearchParams(nextStationId ? { station: nextStationId } : {});
   };
 
   return (
@@ -67,7 +75,7 @@ export function ForecastPage() {
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-3xl font-bold tracking-tight">Прогноз дорожнього руху</h1>
+          <h1 className="traffic-heading text-3xl font-bold">Прогноз дорожнього руху</h1>
           <p className="text-muted-foreground mt-1">
             Прогнозуйте дорожній рух за допомогою моделей машинного навчання
           </p>
@@ -94,24 +102,57 @@ export function ForecastPage() {
                 <div className="space-y-2">
                   <Label htmlFor="stationId">Станція *</Label>
                   <Select
-                    value={formData.stationId}
-                    onValueChange={(v) => setFormData(prev => ({ ...prev, stationId: v }))}
+                    value={selectedStation?.id ?? ''}
+                    onValueChange={(id) => setSearchParams({ station: id }, { replace: true })}
+                    disabled={stationOptions.length === 0}
                   >
-                    <SelectTrigger>
+                    <SelectTrigger id="stationId">
                       <SelectValue placeholder="Виберіть станцію" />
                     </SelectTrigger>
                     <SelectContent>
-                      {stations.map((station) => (
+                      {stationOptions.map((station) => (
                         <SelectItem key={station.id} value={station.id}>
                           {station.name} ({station.externalId})
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
-                  {formData.stationId && (
+                  {stationsQuery.isLoading && (
+                    <p role="status" className="text-sm text-muted-foreground">Завантажуємо станції…</p>
+                  )}
+                  {stationsData && stationsData.total === 0 && !selectedStation && (
+                    <p className="text-sm text-muted-foreground">Немає активних станцій</p>
+                  )}
+                  {stationsQuery.isError && (
+                    <Button type="button" variant="ghost" onClick={() => stationsQuery.refetch()}>
+                      Повторити завантаження станцій
+                    </Button>
+                  )}
+                  {selectedStationQuery.isError && (
+                    <p role="alert" className="text-sm text-destructive">
+                      {getApiErrorMessage(selectedStationQuery.error, 'Не вдалося завантажити вибрану станцію')}
+                    </p>
+                  )}
+                  {(stationPage > 0 || (stationsData?.total ?? 0) > stationPageSize) && (
+                    <div className="flex items-center gap-2">
+                      <Button type="button" variant="outline" size="sm" disabled={stationPage === 0}
+                        onClick={() => setStationPage(page => page - 1)}>
+                        Попередня
+                      </Button>
+                      <span className="text-sm">
+                        {stationPage + 1}{stationsData && ` / ${Math.max(1, Math.ceil(stationsData.total / stationPageSize))}`}
+                      </span>
+                      <Button type="button" variant="outline" size="sm"
+                        disabled={!stationsData || (stationPage + 1) * stationPageSize >= stationsData.total}
+                        onClick={() => setStationPage(page => page + 1)}>
+                        Наступна
+                      </Button>
+                    </div>
+                  )}
+                  {selectedStation && (
                     <Link
                       className="text-sm text-primary underline underline-offset-4"
-                      to={`/stations/${encodeURIComponent(formData.stationId)}`}
+                      to={`/stations/${encodeURIComponent(selectedStation.id)}`}
                     >
                       Завантажити вимірювання для станції
                     </Link>
@@ -124,11 +165,11 @@ export function ForecastPage() {
                     value={formData.modelName || '__auto__'}
                     onValueChange={(v) => setFormData(prev => ({ ...prev, modelName: v === '__auto__' ? '' : v }))}
                   >
-                    <SelectTrigger>
-                      <SelectValue placeholder="Автоматично вибрати найкращу модель" />
+                    <SelectTrigger id="modelName">
+                      <SelectValue placeholder="Виберіть модель" />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="__auto__">Автоматичний вибір</SelectItem>
+                      <SelectItem value="__auto__">Модель за замовчуванням</SelectItem>
                       {models.map((model) => (
                         <SelectItem key={model.name} value={model.name}>
                           {modelNameLabels[model.name] ?? model.name} ({modelTypeLabels[model.model_type] ?? 'Інший тип моделі'})
@@ -136,24 +177,30 @@ export function ForecastPage() {
                       ))}
                     </SelectContent>
                   </Select>
+                  {modelsQuery.isError && (
+                    <Button type="button" variant="ghost" onClick={() => modelsQuery.refetch()}>
+                      Повторити завантаження моделей
+                    </Button>
+                  )}
                 </div>
               </div>
 
               <div className="space-y-2">
                 <Label htmlFor="forecastHorizonMinutes">Горизонт прогнозу</Label>
-                <div className="flex items-center gap-4">
+                <div className="flex flex-wrap items-center gap-4">
                   <Input
                     id="forecastHorizonMinutes"
                     type="number"
                     min="5"
                     max="1440"
-                    step="5"
+                    step="1"
+                    required
                     value={formData.forecastHorizonMinutes}
-                    onChange={(e) => setFormData(prev => ({ ...prev, forecastHorizonMinutes: parseInt(e.target.value) || 60 }))}
+                    onChange={(e) => setFormData(prev => ({ ...prev, forecastHorizonMinutes: e.target.value }))}
                     className="w-32"
                   />
                   <span className="text-muted-foreground">хвилин (5–1440)</span>
-                  <div className="flex gap-2 ml-auto">
+                  <div className="flex flex-wrap gap-2">
                     {[15, 30, 60, 120, 240, 480, 1440].map((preset) => (
                       <Button
                         key={preset}
@@ -161,9 +208,9 @@ export function ForecastPage() {
                         variant="outline"
                         size="sm"
                         className={cn(
-                          formData.forecastHorizonMinutes === preset ? 'bg-primary text-primary-foreground' : ''
+                          Number(formData.forecastHorizonMinutes) === preset ? 'bg-primary text-primary-foreground' : ''
                         )}
-                        onClick={() => setFormData(prev => ({ ...prev, forecastHorizonMinutes: preset }))}
+                        onClick={() => setFormData(prev => ({ ...prev, forecastHorizonMinutes: String(preset) }))}
                       >
                         {preset < 60 ? `${preset} хв` : `${preset / 60} год`}
                       </Button>
@@ -174,7 +221,7 @@ export function ForecastPage() {
             </form>
           </CardContent>
           <CardFooter className="flex justify-end">
-            <Button type="submit" form="forecast-form" disabled={requestForecastMutation.isPending || !formData.stationId}>
+            <Button type="submit" form="forecast-form" disabled={requestForecastMutation.isPending || !selectedStation}>
               {requestForecastMutation.isPending ? (
                 <><Loader2 className="mr-2 h-4 w-4 animate-spin" />Створення…</>
               ) : (
@@ -224,9 +271,9 @@ export function ForecastPage() {
             <CardTitle>Доступні станції</CardTitle>
           </CardHeader>
           <CardContent>
-            <p className="text-3xl font-bold">{stations.length}</p>
+            <p className="text-3xl font-bold">{stationsData?.total ?? '—'}</p>
             <p className="text-sm text-muted-foreground">
-              {stations.filter(s => s.isActive).length} активних станцій
+              Активні станції
             </p>
           </CardContent>
         </Card>
@@ -274,10 +321,13 @@ function ForecastResults({
         <CardContent className="py-12 text-center">
           <XCircle className="mx-auto h-12 w-12 text-destructive" />
           <h3 className="mt-4 text-lg font-medium">Не вдалося завантажити прогноз</h3>
-          <p className="text-muted-foreground mt-2">Спробуйте ще раз або створіть новий прогноз</p>
-          <Button className="mt-4" onClick={onNewForecast}>
-            Новий прогноз
-          </Button>
+          <p className="text-muted-foreground mt-2">
+            {getApiErrorMessage(error, 'Не вдалося завантажити прогноз')}
+          </p>
+          <div className="mt-4 flex flex-wrap justify-center gap-2">
+            <Button onClick={() => refetch()}>Спробувати ще раз</Button>
+            <Button variant="outline" onClick={onNewForecast}>Новий прогноз</Button>
+          </div>
         </CardContent>
       </Card>
     );
@@ -424,11 +474,12 @@ function MetricCard({ label, value, icon: Icon }: { label: string; value: string
 }
 
 function ForecastChart({ predictions }: { predictions: CoreForecastPrediction[] }) {
-  const chartData = predictions.slice(0, 200).map((p) => ({
+  const chartData = predictions.map((p) => ({
     time: new Date(p.time).toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit' }),
     predicted: p.vehicle_count,
-    lower: p.confidence_lower || p.vehicle_count * 0.8,
-    upper: p.confidence_upper || p.vehicle_count * 1.2,
+    confidence: p.confidence_lower != null && p.confidence_upper != null
+      ? [p.confidence_lower, p.confidence_upper]
+      : null,
   }));
 
   return (
@@ -437,12 +488,12 @@ function ForecastChart({ predictions }: { predictions: CoreForecastPrediction[] 
         <AreaChart data={chartData} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
           <defs>
             <linearGradient id="color-predicted" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="5%" stopColor="hsl(var(--primary))" stopOpacity={0.3} />
-              <stop offset="95%" stopColor="hsl(var(--primary))" stopOpacity={0} />
+              <stop offset="5%" stopColor="hsl(var(--signal))" stopOpacity={0.3} />
+              <stop offset="95%" stopColor="hsl(var(--signal))" stopOpacity={0} />
             </linearGradient>
             <linearGradient id="color-confidence" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="5%" stopColor="hsl(var(--primary))" stopOpacity={0.1} />
-              <stop offset="95%" stopColor="hsl(var(--primary))" stopOpacity={0} />
+              <stop offset="5%" stopColor="hsl(var(--signal))" stopOpacity={0.1} />
+              <stop offset="95%" stopColor="hsl(var(--signal))" stopOpacity={0} />
             </linearGradient>
           </defs>
           <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
@@ -450,19 +501,16 @@ function ForecastChart({ predictions }: { predictions: CoreForecastPrediction[] 
           <YAxis tickLine={false} axisLine={false} tick={{ fontSize: 12 }} />
           <Tooltip
             contentStyle={{ backgroundColor: 'hsl(var(--background))', border: '1px solid hsl(var(--border))', borderRadius: 0 }}
-            formatter={(value: number) => [value.toLocaleString('uk-UA', { minimumFractionDigits: 0, maximumFractionDigits: 0 }), 'Транспортні засоби']}
+            formatter={(value: number | number[]) => {
+              const format = (count: number) => count.toLocaleString('uk-UA', { maximumFractionDigits: 0 });
+              return Array.isArray(value)
+                ? [value.map(format).join(' – '), 'Довірчий інтервал']
+                : [format(value), 'Транспортні засоби'];
+            }}
           />
           <Area
             type="monotone"
-            dataKey="lower"
-            stroke="transparent"
-            strokeWidth={0}
-            fillOpacity={1}
-            fill="hsl(var(--muted))"
-          />
-          <Area
-            type="monotone"
-            dataKey="upper"
+            dataKey="confidence"
             stroke="transparent"
             strokeWidth={0}
             fillOpacity={1}
@@ -471,7 +519,7 @@ function ForecastChart({ predictions }: { predictions: CoreForecastPrediction[] 
           <Area
             type="monotone"
             dataKey="predicted"
-            stroke="hsl(var(--primary))"
+            stroke="hsl(var(--signal))"
             strokeWidth={2}
             fillOpacity={1}
             fill="url(#color-predicted)"

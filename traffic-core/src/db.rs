@@ -33,6 +33,10 @@ pub struct Database {
 impl Database {
     pub async fn new(database_url: &str) -> Result<Self> {
         let pool = MySqlPoolOptions::new()
+            .after_connect(|connection, _| Box::pin(async move {
+                sqlx::query("SET time_zone = '+00:00'").execute(connection).await?;
+                Ok(())
+            }))
             .max_connections(20)
             .min_connections(5)
             .acquire_timeout(Duration::from_secs(10))
@@ -50,6 +54,10 @@ impl Database {
     
     pub async fn with_config(config: &DatabaseConfig) -> Result<Self> {
         let pool = MySqlPoolOptions::new()
+            .after_connect(|connection, _| Box::pin(async move {
+                sqlx::query("SET time_zone = '+00:00'").execute(connection).await?;
+                Ok(())
+            }))
             .max_connections(config.max_connections)
             .min_connections(config.min_connections)
             .acquire_timeout(Duration::from_secs(config.acquire_timeout_secs))
@@ -215,7 +223,7 @@ impl StationRepository for StationRepo {
                    road_type, lane_count, speed_limit, sensor_type, metadata,
                    is_active, created_at, updated_at
             FROM stations WHERE (NOT ? OR is_active = TRUE)
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, id ASC
             LIMIT ? OFFSET ?
             "#)
             .bind(active_only)
@@ -279,30 +287,55 @@ impl StationRepository for StationRepo {
         let mut count = 0;
         
         for station in stations {
+            let station_id = station.id.to_string();
             let result = sqlx::query(r#"
-                INSERT INTO stations (id, external_id, name, location_lat, location_lng, road_type, lane_count, speed_limit, is_active, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+                INSERT INTO stations (id, external_id, name, location_lat, location_lng, road_type, lane_count, speed_limit, sensor_type, is_active, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
                 ON DUPLICATE KEY UPDATE
+                    external_id = VALUES(external_id),
                     name = VALUES(name),
                     location_lat = VALUES(location_lat),
                     location_lng = VALUES(location_lng),
                     road_type = VALUES(road_type),
                     lane_count = VALUES(lane_count),
                     speed_limit = VALUES(speed_limit),
+                    sensor_type = IF(?, VALUES(sensor_type), sensor_type),
                     is_active = VALUES(is_active),
                     updated_at = NOW()
                 "#)
-                .bind(station.id.to_string())
-                .bind(station.external_id)
+                .bind(&station_id)
+                .bind(&station.external_id)
                 .bind(station.name)
                 .bind(station.location_lat)
                 .bind(station.location_lng)
                 .bind(station.road_type)
                 .bind(station.lane_count)
                 .bind(station.speed_limit)
+                .bind(station.sensor_type.as_ref().and_then(|value| value.as_deref()))
                 .bind(station.is_active)
+                .bind(station.sensor_type.is_some())
             .execute(&mut *tx)
+            .await;
+            let result = match result {
+                Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+                    return Err(AppError::Conflict(format!(
+                        "Station '{}' already has a different identity", station.external_id
+                    )));
+                }
+                result => result?,
+            };
+
+            let stored_id: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM stations WHERE external_id = ?",
+            )
+            .bind(&station.external_id)
+            .fetch_optional(&mut *tx)
             .await?;
+            if stored_id.as_deref() != Some(station_id.as_str()) {
+                return Err(AppError::Conflict(format!(
+                    "Station '{}' already has a different identity", station.external_id
+                )));
+            }
             
             if result.rows_affected() > 0 {
                 count += 1;
@@ -418,9 +451,18 @@ impl TrafficRepository for TrafficRepo {
     
     async fn get_hourly_aggregated(&self, station_id: uuid::Uuid, from: chrono::DateTime<chrono::Utc>, to: chrono::DateTime<chrono::Utc>) -> Result<Vec<crate::models::HourlyAggregated>> {
         let data = sqlx::query_as::<_, crate::models::HourlyAggregated>(r#"
-            SELECT bucket, UNHEX(REPLACE(station_id, '-', '')) AS station_id, observation_count, total_vehicles, CAST(avg_vehicles_per_obs AS DOUBLE) AS avg_vehicles_per_obs, CAST(avg_speed_kmh AS DOUBLE) AS avg_speed_kmh, CAST(max_speed_kmh AS DOUBLE) AS max_speed_kmh, CAST(min_speed_kmh AS DOUBLE) AS min_speed_kmh, CAST(avg_occupancy AS DOUBLE) AS avg_occupancy, CAST(max_occupancy AS DOUBLE) AS max_occupancy
-            FROM traffic_hourly
-            WHERE station_id = ? AND bucket >= ? AND bucket <= ?
+            SELECT CAST(DATE_FORMAT(time, '%Y-%m-%d %H:00:00') AS DATETIME) AS bucket,
+                   UNHEX(REPLACE(station_id, '-', '')) AS station_id,
+                   COUNT(*) AS observation_count, CAST(SUM(vehicle_count) AS SIGNED) AS total_vehicles,
+                   CAST(AVG(vehicle_count) AS DOUBLE) AS avg_vehicles_per_obs,
+                   CAST(AVG(avg_speed_kmh) AS DOUBLE) AS avg_speed_kmh,
+                   CAST(MAX(avg_speed_kmh) AS DOUBLE) AS max_speed_kmh,
+                   CAST(MIN(avg_speed_kmh) AS DOUBLE) AS min_speed_kmh,
+                   CAST(AVG(occupancy_percent) AS DOUBLE) AS avg_occupancy,
+                   CAST(MAX(occupancy_percent) AS DOUBLE) AS max_occupancy
+            FROM traffic_observations
+            WHERE station_id = ? AND time >= ? AND time <= ?
+            GROUP BY bucket, station_id
             ORDER BY bucket DESC
             "#)
             .bind(station_id.to_string())
@@ -434,9 +476,17 @@ impl TrafficRepository for TrafficRepo {
     
     async fn get_daily_aggregated(&self, station_id: uuid::Uuid, from: chrono::DateTime<chrono::Utc>, to: chrono::DateTime<chrono::Utc>) -> Result<Vec<crate::models::DailyAggregated>> {
         let data = sqlx::query_as::<_, crate::models::DailyAggregated>(r#"
-            SELECT CAST(bucket AS DATETIME) AS bucket, UNHEX(REPLACE(station_id, '-', '')) AS station_id, observation_count, total_vehicles, CAST(avg_vehicles_per_obs AS DOUBLE) AS avg_vehicles_per_obs, CAST(avg_speed_kmh AS DOUBLE) AS avg_speed_kmh, CAST(max_speed_kmh AS DOUBLE) AS max_speed_kmh, CAST(min_speed_kmh AS DOUBLE) AS min_speed_kmh, CAST(avg_occupancy AS DOUBLE) AS avg_occupancy
-            FROM traffic_daily
-            WHERE station_id = ? AND bucket >= ? AND bucket <= ?
+            SELECT CAST(DATE(time) AS DATETIME) AS bucket,
+                   UNHEX(REPLACE(station_id, '-', '')) AS station_id,
+                   COUNT(*) AS observation_count, CAST(SUM(vehicle_count) AS SIGNED) AS total_vehicles,
+                   CAST(AVG(vehicle_count) AS DOUBLE) AS avg_vehicles_per_obs,
+                   CAST(AVG(avg_speed_kmh) AS DOUBLE) AS avg_speed_kmh,
+                   CAST(MAX(avg_speed_kmh) AS DOUBLE) AS max_speed_kmh,
+                   CAST(MIN(avg_speed_kmh) AS DOUBLE) AS min_speed_kmh,
+                   CAST(AVG(occupancy_percent) AS DOUBLE) AS avg_occupancy
+            FROM traffic_observations
+            WHERE station_id = ? AND time >= ? AND time <= ?
+            GROUP BY bucket, station_id
             ORDER BY bucket DESC
             "#)
             .bind(station_id.to_string())
@@ -508,7 +558,7 @@ impl ForecastRepository for ForecastRepo {
             SELECT UNHEX(REPLACE(id, '-', '')) AS id, UNHEX(REPLACE(station_id, '-', '')) AS station_id, model_name, model_version, forecast_horizon_minutes, created_at, expires_at
             FROM forecasts
             WHERE station_id = ?
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, id ASC
             LIMIT ? OFFSET ?
             "#)
             .bind(station_id.to_string())

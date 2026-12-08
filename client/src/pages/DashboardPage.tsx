@@ -21,14 +21,14 @@ export function DashboardPage() {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 traffic-hero border p-5 md:p-8">
         <div>
-          <h1 className="text-3xl font-bold tracking-tight">Огляд</h1>
+          <h1 className="traffic-heading text-4xl font-black md:text-5xl">Огляд</h1>
           <p className="text-muted-foreground mt-1">
             Відстежуйте й прогнозуйте дорожній рух на станціях
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Button variant="outline" onClick={() => refetchStations()} disabled={stationsLoading}>
             <RefreshCw className="h-4 w-4 mr-2" /> Оновити
           </Button>
@@ -48,7 +48,7 @@ export function DashboardPage() {
             <MapPin className="h-4 w-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
-            <div className="text-3xl font-semibold tabular-nums">{totalStations}</div>
+            <div className="font-mono text-3xl font-bold tabular-nums">{totalStations}</div>
             <p className="text-xs text-muted-foreground">{activeStations} активних</p>
           </CardContent>
         </Card>
@@ -59,7 +59,7 @@ export function DashboardPage() {
             <BarChart2 className="h-4 w-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
-            <div className="text-3xl font-semibold tabular-nums">{modelsData?.length || 0}</div>
+            <div className="font-mono text-3xl font-bold tabular-nums">{modelsData?.length || 0}</div>
             <p className="text-xs text-muted-foreground">Моделі прогнозування</p>
           </CardContent>
         </Card>
@@ -70,7 +70,7 @@ export function DashboardPage() {
             <TrendingUp className="h-4 w-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
-            <div className="text-3xl font-semibold tabular-nums">—</div>
+            <div className="font-mono text-3xl font-bold tabular-nums">—</div>
             <p className="text-xs text-muted-foreground">Прогнози в реальному часі</p>
           </CardContent>
         </Card>
@@ -81,7 +81,7 @@ export function DashboardPage() {
             <RefreshCw className="h-4 w-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
-            <div className="text-3xl font-semibold tabular-nums text-primary">Наживо</div>
+            <div className="font-mono text-3xl font-bold tabular-nums text-[hsl(var(--signal))]">Наживо</div>
             <p className="text-xs text-muted-foreground">Автооновлення ввімкнено</p>
           </CardContent>
         </Card>

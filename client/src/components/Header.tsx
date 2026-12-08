@@ -15,9 +15,9 @@ export function Header({
   setTheme,
 }: HeaderProps) {
   return (
-    <header className="sticky top-0 z-30 flex h-16 items-center gap-4 border-b bg-card px-4 lg:px-6">
+    <header className="sticky top-0 z-30 flex h-16 items-center gap-4 border-b border-b-[hsl(var(--signal)/0.45)] bg-card px-4 lg:px-6">
       <button
-        className="lg:hidden p-2 rounded-md text-muted-foreground hover:bg-accent"
+        className="border p-2 text-foreground hover:bg-accent lg:hidden"
         onClick={onMenuClick}
         aria-label="Перемкнути меню" aria-expanded={sidebarOpen}
       >
@@ -30,7 +30,7 @@ export function Header({
 
       <div className="flex items-center gap-2">
         {/* Theme toggle */}
-        <div className="hidden sm:flex items-center gap-1 border bg-muted p-1">
+        <div className="flex items-center gap-1 border bg-muted p-1">
           {(['light', 'dark', 'system'] as const).map((t) => (
             <button
               key={t}
@@ -40,7 +40,7 @@ export function Header({
               className={cn(
                 'border border-transparent px-2 py-1 text-xs font-medium transition-colors',
                 theme === t
-                  ? 'border-border bg-card text-foreground'
+                  ? 'border-primary bg-primary text-primary-foreground'
                   : 'text-muted-foreground hover:text-foreground'
               )}
             >

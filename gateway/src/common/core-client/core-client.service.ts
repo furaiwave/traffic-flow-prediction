@@ -2,7 +2,7 @@ import { BadGatewayException, HttpException, Injectable, Logger, OnModuleInit } 
 import { ConfigService } from '@nestjs/config';
 import { HttpService } from '@nestjs/axios';
 import { firstValueFrom, Observable } from 'rxjs';
-import { AxiosError, AxiosResponse } from 'axios';
+import { AxiosResponse, isAxiosError } from 'axios';
 
 export interface CoreStation {
   id: string;
@@ -10,10 +10,10 @@ export interface CoreStation {
   name: string;
   location_lat: number;
   location_lng: number;
-  road_type?: string;
-  lane_count?: number;
-  speed_limit?: number;
-  sensor_type?: string;
+  road_type?: string | null;
+  lane_count?: number | null;
+  speed_limit?: number | null;
+  sensor_type?: string | null;
   metadata: Record<string, any>;
   is_active: boolean;
   created_at: string;
@@ -134,12 +134,19 @@ export class CoreClientService implements OnModuleInit {
       const response = await firstValueFrom(request);
       return response.data;
     } catch (error) {
-      if (error instanceof AxiosError) {
+      if (isAxiosError(error)) {
         this.logger.error(`Core API error: ${error.response?.status} - ${JSON.stringify(error.response?.data)}`);
         const status = error.response?.status;
-        const coreError = error.response?.data?.error;
-        if (status && status >= 400 && status < 500 && typeof coreError?.code === 'string') {
-          throw new HttpException({ error: { code: coreError.code, message: coreError.message } }, status);
+        const responseBody = error.response?.data;
+        const coreError = responseBody?.error;
+        if (status && status >= 400 && status < 500) {
+          if (typeof coreError?.code === 'string') {
+            throw new HttpException({ error: { code: coreError.code, message: coreError.message } }, status);
+          }
+          throw new HttpException(
+            typeof responseBody === 'string' ? responseBody : 'Invalid traffic core request',
+            status,
+          );
         }
         throw new BadGatewayException('Traffic core request failed');
       }

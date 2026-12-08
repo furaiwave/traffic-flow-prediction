@@ -13,7 +13,7 @@ export function ForecastHistoryPage() {
   const [page, setPage] = useState(0);
   const pageSize = 20;
 
-  const { data, isLoading, refetch } = useForecastHistory(page, pageSize);
+  const { data, isLoading, isError, refetch } = useForecastHistory(page, pageSize);
   
   const requests = data?.requests || [];
   const total = data?.total || 0;
@@ -34,7 +34,7 @@ export function ForecastHistoryPage() {
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-3xl font-bold tracking-tight">Історія прогнозів</h1>
+          <h1 className="traffic-heading text-3xl font-bold">Історія прогнозів</h1>
           <p className="text-muted-foreground mt-1">
             Переглядайте попередні запити на прогноз
           </p>
@@ -59,6 +59,16 @@ export function ForecastHistoryPage() {
                   <div className="animate-pulse bg-muted h-8 w-24 rounded" />
                 </div>
               ))}
+            </div>
+          ) : isError ? (
+            <div className="py-12 text-center" role="alert">
+              <p>Не вдалося завантажити історію прогнозів</p>
+              <Button className="mt-4" onClick={() => refetch()}>Спробувати ще раз</Button>
+            </div>
+          ) : requests.length === 0 && page > 0 ? (
+            <div className="py-12 text-center">
+              <p>На цій сторінці немає запитів</p>
+              <Button className="mt-4" onClick={() => setPage(0)}>На першу сторінку</Button>
             </div>
           ) : requests.length === 0 ? (
             <div className="py-12 text-center">
@@ -198,6 +208,7 @@ export function ForecastHistoryPage() {
             <div className="text-2xl font-bold text-green-600">
               {requests.filter(r => r.status === 'completed').length}
             </div>
+            <p className="text-xs text-muted-foreground">На цій сторінці</p>
           </CardContent>
         </Card>
 
@@ -210,6 +221,7 @@ export function ForecastHistoryPage() {
             <div className="text-2xl font-bold text-yellow-600">
               {requests.filter(r => r.status === 'processing' || r.status === 'pending').length}
             </div>
+            <p className="text-xs text-muted-foreground">На цій сторінці</p>
           </CardContent>
         </Card>
 
@@ -222,6 +234,7 @@ export function ForecastHistoryPage() {
             <div className="text-2xl font-bold text-red-600">
               {requests.filter(r => r.status === 'failed').length}
             </div>
+            <p className="text-xs text-muted-foreground">На цій сторінці</p>
           </CardContent>
         </Card>
       </div>

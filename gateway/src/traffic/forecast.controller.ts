@@ -1,5 +1,6 @@
-import { Controller, Get, Post, Param, Query, Body } from '@nestjs/common';
+import { BadRequestException, Controller, DefaultValuePipe, Get, ParseIntPipe, Post, Param, Query, Body } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiQuery } from '@nestjs/swagger';
+import { isUUID } from 'class-validator';
 
 import { TrafficService } from './traffic.service';
 
@@ -17,6 +18,16 @@ export class ForecastController {
       modelName?: string;
     },
   ) {
+    if (!body || typeof body.stationId !== 'string' || !isUUID(body.stationId)) {
+      throw new BadRequestException('Provide a valid stationId');
+    }
+    const { forecastHorizonMinutes, modelName } = body;
+    if (!Number.isInteger(forecastHorizonMinutes) || forecastHorizonMinutes < 5 || forecastHorizonMinutes > 1440) {
+      throw new BadRequestException('Forecast horizon must be an integer between 5 and 1440 minutes');
+    }
+    if (modelName !== undefined && (typeof modelName !== 'string' || modelName.trim().length === 0 || modelName.length > 100)) {
+      throw new BadRequestException('Invalid model name');
+    }
     return this.trafficService.requestForecast(body);
   }
 
@@ -25,10 +36,13 @@ export class ForecastController {
   @ApiQuery({ name: 'page', required: false, type: Number })
   @ApiQuery({ name: 'pageSize', required: false, type: Number })
   async getForecastHistory(
-    @Query('page') page = 0,
-    @Query('pageSize') pageSize = 20,
+    @Query('page', new DefaultValuePipe(0), ParseIntPipe) page: number,
+    @Query('pageSize', new DefaultValuePipe(20), ParseIntPipe) pageSize: number,
   ) {
-    return this.trafficService.getForecastHistory(Number(page), Number(pageSize));
+    if (page < 0 || pageSize < 1 || pageSize > 100 || !Number.isSafeInteger(page * pageSize)) {
+      throw new BadRequestException('Invalid forecast pagination');
+    }
+    return this.trafficService.getForecastHistory(page, pageSize);
   }
 
   @Get('requests/:requestId')

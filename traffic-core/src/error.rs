@@ -168,8 +168,7 @@ impl IntoResponse for AppError {
         let body = Json(json!({
             "error": {
                 "code": error_code,
-                "message": message,
-                "details": self.to_string()
+                "message": message
             }
         }));
         

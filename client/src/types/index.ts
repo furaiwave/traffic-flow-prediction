@@ -7,6 +7,7 @@ export interface Station {
   roadType: string | null;
   laneCount: number | null;
   speedLimit: number | null;
+  sensorType: string | null;
   isActive: boolean;
   createdAt: string;
   updatedAt: string;

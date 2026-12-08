@@ -4,48 +4,54 @@
 
 @layer base {
   :root {
-    --background: 216 20% 96%;
-    --foreground: 222 27% 12%;
-    --card: 0 0% 100%;
-    --card-foreground: 222.2 84% 4.9%;
-    --popover: 0 0% 100%;
-    --popover-foreground: 222.2 84% 4.9%;
-    --primary: 224 74% 42%;
-    --primary-foreground: 210 40% 98%;
-    --secondary: 216 20% 91%;
-    --secondary-foreground: 222.2 47.4% 11.2%;
-    --muted: 216 17% 92%;
-    --muted-foreground: 218 16% 36%;
-    --accent: 222 42% 91%;
-    --accent-foreground: 222.2 47.4% 11.2%;
+    --background: 48 20% 91%;
+    --foreground: 58 14% 13%;
+    --card: 48 28% 96%;
+    --card-foreground: var(--foreground);
+    --popover: 48 28% 96%;
+    --popover-foreground: var(--foreground);
+    --primary: 53 95% 44%;
+    --primary-foreground: 55 30% 8%;
+    --secondary: 55 16% 85%;
+    --secondary-foreground: var(--foreground);
+    --muted: 52 14% 88%;
+    --muted-foreground: 60 8% 34%;
+    --accent: 52 44% 84%;
+    --accent-foreground: var(--foreground);
     --destructive: 0 70% 42%;
     --destructive-foreground: 210 40% 98%;
-    --border: 218 15% 78%;
-    --input: 218 16% 57%;
-    --ring: 224 74% 42%;
+    --border: 58 11% 73%;
+    --input: 58 10% 52%;
+    --ring: 49 96% 29%;
     --radius: 0;
+    --signal: 50 95% 27%;
+    --chart-speed: 178 66% 29%;
+    --chart-occupancy: 17 75% 38%;
   }
 
   .dark {
-    --background: 222 22% 10%;
-    --foreground: 216 22% 94%;
-    --card: 222 20% 13%;
-    --card-foreground: 210 40% 98%;
-    --popover: 222 20% 16%;
-    --popover-foreground: 210 40% 98%;
-    --primary: 216 93% 71%;
-    --primary-foreground: 224 36% 12%;
-    --secondary: 220 17% 21%;
-    --secondary-foreground: 210 40% 98%;
-    --muted: 220 16% 18%;
-    --muted-foreground: 217 16% 70%;
-    --accent: 220 25% 23%;
-    --accent-foreground: 210 40% 98%;
+    --background: 64 10% 8%;
+    --foreground: 52 20% 92%;
+    --card: 65 9% 12%;
+    --card-foreground: var(--foreground);
+    --popover: 65 10% 15%;
+    --popover-foreground: var(--foreground);
+    --primary: 54 97% 59%;
+    --primary-foreground: 55 30% 8%;
+    --secondary: 64 10% 19%;
+    --secondary-foreground: var(--foreground);
+    --muted: 62 8% 17%;
+    --muted-foreground: 58 8% 66%;
+    --accent: 56 20% 18%;
+    --accent-foreground: var(--foreground);
     --destructive: 0 59% 43%;
     --destructive-foreground: 210 40% 98%;
-    --border: 219 16% 29%;
-    --input: 218 16% 45%;
-    --ring: 216 93% 71%;
+    --border: 61 11% 24%;
+    --input: 60 10% 43%;
+    --ring: var(--primary);
+    --signal: var(--primary);
+    --chart-speed: 172 58% 60%;
+    --chart-occupancy: 21 92% 68%;
   }
 }
 
@@ -114,4 +120,41 @@
 /* Focus styles */
 *:focus-visible {
   @apply outline-none ring-2 ring-ring ring-offset-2 ring-offset-background;
+}
+@layer components {
+  .traffic-shell {
+    background-image:
+      linear-gradient(hsl(var(--border) / 0.24) 1px, transparent 1px),
+      linear-gradient(90deg, hsl(var(--border) / 0.24) 1px, transparent 1px);
+    background-size: 32px 32px;
+  }
+
+  .traffic-panel {
+    background-image: linear-gradient(hsl(var(--signal)), hsl(var(--signal)));
+    background-repeat: no-repeat;
+    background-size: 24px 1px;
+  }
+
+  .traffic-heading {
+    overflow-wrap: anywhere;
+    text-transform: uppercase;
+    letter-spacing: 0.055em;
+  }
+
+  .traffic-hero {
+    border-inline-start: 4px solid hsl(var(--signal));
+    background-color: hsl(var(--card));
+    background-image: repeating-linear-gradient(
+      -45deg,
+      hsl(var(--signal) / 0.3) 0 4px,
+      transparent 4px 9px
+    );
+    background-repeat: no-repeat;
+    background-position: right bottom;
+    background-size: 100% 4px;
+  }
+
+  .traffic-brand {
+    clip-path: polygon(0 0, 75% 0, 100% 25%, 100% 100%, 25% 100%, 0 75%);
+  }
 }

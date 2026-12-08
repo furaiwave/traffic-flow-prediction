@@ -40,6 +40,7 @@ coverage/
 *.sqlite
 *.db
 *.sql
+!traffic-core/migrations/*.sql
 
 # Temporary files
 *.tmp

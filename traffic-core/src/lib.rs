@@ -54,6 +54,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_invalid_forecast_inputs() {
+        let engine = MlEngine::new(MlConfig::default());
+        let mut input = ForecastInput {
+            station_id: Uuid::new_v4(),
+            historical_data: vec![100.0; 20],
+            horizon_minutes: -1,
+            model_name: "moving_avg_v1".to_string(),
+        };
+        assert!(matches!(engine.predict(input.clone()).await, Err(crate::error::AppError::BadRequest(_))));
+
+        input.horizon_minutes = 10;
+        input.historical_data[0] = f64::NAN;
+        assert!(matches!(engine.predict(input).await, Err(crate::error::AppError::BadRequest(_))));
+    }
+
+    #[tokio::test]
     async fn test_arima_forecast() {
         let config = MlConfig::default();
         let engine = MlEngine::new(config);
