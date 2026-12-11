@@ -118,6 +118,23 @@ export interface CoreForecastPrediction {
   occupancy_percent?: number | null;
 }
 
+export interface ModelScore {
+  model_name: string;
+  mae: number | null;
+  rmse: number | null;
+  smape: number | null;
+  error: string | null;
+}
+
+export interface ForecastEvaluation {
+  folds: number;
+  test_points_per_fold: number;
+  step_minutes: number;
+  auto_selected: boolean;
+  models: ModelScore[];
+  backtest: { time: string; actual: number; predicted: number }[];
+}
+
 export interface CoreForecastResult {
   model_name: string;
   model_version: string;
@@ -129,7 +146,32 @@ export interface CoreForecastResult {
     mape?: number | null;
     training_samples?: number | null;
   };
+  evaluation?: ForecastEvaluation | null;
   created_at: string;
+}
+
+export interface TrafficAnalysis {
+  from: string;
+  to: string;
+  samples: number;
+  step_minutes: number;
+  total_vehicles: number;
+  avg_vehicles_per_hour: number;
+  free_flow_speed_kmh: number | null;
+  congestion_threshold_kmh: number | null;
+  congestion_percent: number | null;
+  morning_peak: { hour: number; vehicles_per_hour: number } | null;
+  evening_peak: { hour: number; vehicles_per_hour: number } | null;
+  hourly_profile: {
+    hour: number;
+    weekday_vehicles: number | null;
+    weekend_vehicles: number | null;
+    avg_speed_kmh: number | null;
+    avg_occupancy: number | null;
+    congestion_percent: number | null;
+  }[];
+  weekday_profile: { weekday: number; days: number; avg_daily_vehicles: number | null }[];
+  congestion_episodes: { start: string; end: string; duration_minutes: number; min_speed_kmh: number }[];
 }
 
 export interface ForecastRequestRecord {

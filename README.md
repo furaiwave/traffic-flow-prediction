@@ -168,6 +168,39 @@ npm run start:client
 cd client && npm run dev
 ```
 
+## Big data: the PeMS04 dataset
+
+`data/PEMS04.npz` holds measurements of 307 highway sensors in California, taken every 5 minutes
+during January and February 2018: about 5.2 million records of vehicle count, lane occupancy and
+speed.
+
+Import it into the core database (from `traffic-core/`, MySQL must be running):
+
+```bash
+cargo run --release --bin import_pems                              # all 5.2 million rows
+cargo run --release --bin import_pems -- --sensors 20 --days 30    # a smaller sample
+```
+
+The full import took 67 seconds (about 78,000 rows per second) on a 12-thread PC with a default
+MySQL 8.0 setup.
+
+Then open the stations page and press the sync button: the imported stations (`PEMS04_000`, …)
+appear in the interface. The dataset has no coordinates, so all of them get the same approximate
+location.
+
+Each station page shows an analysis of the traffic: morning and evening peak hours, daily and
+weekly profiles, free-flow speed and congestion episodes (speed below 60% of free-flow). Hours are
+in UTC.
+
+### Experiment
+
+```bash
+cargo run --release --bin experiment
+```
+
+Compares the accuracy of all models on the dataset, measures model fitting time and analysis
+throughput, and writes the report to [docs/experiment.md](docs/experiment.md). No database needed.
+
 ## API Endpoints
 
 ### Gateway (NestJS) - Port 3000
@@ -179,6 +212,7 @@ cd client && npm run dev
 - `POST /api/traffic/stations/sync` - Sync stations from core
 - `GET /api/traffic/data/:stationId` - Get historical data
 - `GET /api/traffic/data/:stationId/latest` - Get latest observations
+- `GET /api/traffic/data/:stationId/analysis` - Profiles, peak hours, congestion
 - `GET /api/traffic/data/:stationId/aggregated/hourly` - Hourly aggregates
 - `GET /api/traffic/data/:stationId/aggregated/daily` - Daily aggregates
 - `POST /api/forecast` - Request new forecast
@@ -198,6 +232,7 @@ cd client && npm run dev
 - `POST /api/v1/data/ingest` - Ingest traffic data
 - `GET /api/v1/data/station/:stationId` - Get station data
 - `GET /api/v1/data/station/:stationId/latest` - Latest observations
+- `GET /api/v1/data/station/:stationId/analysis` - Profiles, peak hours, congestion (`from`, `to` optional)
 - `GET /api/v1/data/station/:stationId/aggregated/hourly` - Hourly aggregates
 - `GET /api/v1/data/station/:stationId/aggregated/daily` - Daily aggregates
 - `POST /api/v1/forecast` - Create forecast
@@ -258,7 +293,7 @@ TRAFFIC_DATABASE_URL=mysql://traffic_user:traffic_pass@localhost:3306/traffic_da
 TRAFFIC_REDIS_URL=redis://localhost:6379
 
 # ML
-TRAFFIC_ML_DEFAULT_MODEL=arima_v1
+TRAFFIC_ML_DEFAULT_MODEL=auto
 
 # Gateway
 TRAFFIC_GATEWAY_URL=http://localhost:3000
@@ -298,15 +333,19 @@ pnpm run test           # Run tests
 
 ## Forecasting Models
 
-The Rust core includes multiple forecasting models:
+The Rust core includes seven forecasting models:
 
-1. **ARIMA** (`arima_v1`) - Autoregressive model using linear regression on lagged values
-2. **Linear Trend** (`linear_v1`) - Linear regression with time features (hour, day of week)
-3. **Moving Average** (`moving_avg_v1`) - Simple moving average
-4. **Exponential Smoothing** (`exp_smoothing_v1`) - Simple exponential smoothing
-5. **Random Forest** (`rf_v1`) - Decision tree ensemble with lag features
+1. **Seasonal naive** (`seasonal_naive_v1`) - Baseline: the value from the same time a week (or day) earlier
+2. **ARIMA** (`arima_v1`) - ARIMA(2,1,2), Hannan-Rissanen estimation
+3. **Seasonal ARIMA** (`sarima_v1`) - ARMA on seasonal differences
+4. **Linear Trend** (`linear_v1`) - Linear regression with daily and weekly Fourier harmonics
+5. **Moving Average** (`moving_avg_v1`) - Mean of the latest observations
+6. **Exponential Smoothing** (`exp_smoothing_v1`) - Holt-Winters with a daily season
+7. **Random Forest** (`rf_v1`) - Decision tree ensemble with lag and time-of-day features
 
-Models are selected automatically based on data characteristics, or can be specified explicitly.
+With `auto` (the default) every model is backtested on the latest data and the one with the lowest
+mean absolute error is used; a model can also be chosen explicitly. A forecast trains on the three
+weeks before the station's latest observation and starts right after it.
 
 ## License
 

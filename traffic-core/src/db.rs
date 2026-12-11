@@ -1,6 +1,6 @@
 //! Database layer for Traffic Core (MySQL)
 
-use sqlx::{mysql::MySqlPoolOptions, MySqlPool};
+use sqlx::{mysql::MySqlPoolOptions, MySql, MySqlPool, QueryBuilder};
 use std::time::Duration;
 use tracing::info;
 use crate::config::DatabaseConfig;
@@ -23,6 +23,9 @@ const FORECAST_BY_ID: &str = r#"
            input_window_minutes, predictions, metrics, created_at, expires_at
     FROM forecasts WHERE id = ?
 "#;
+
+/// Nine bound values per row; MySQL allows 65535 per statement.
+const INSERT_CHUNK_ROWS: usize = 2000;
 
 pub type DatabasePool = MySqlPool;
 
@@ -132,6 +135,7 @@ pub trait TrafficRepository: Send + Sync {
     async fn get_latest(&self, station_id: uuid::Uuid, count: i64) -> Result<Vec<crate::models::TrafficObservation>>;
     async fn get_hourly_aggregated(&self, station_id: uuid::Uuid, from: chrono::DateTime<chrono::Utc>, to: chrono::DateTime<chrono::Utc>) -> Result<Vec<crate::models::HourlyAggregated>>;
     async fn get_daily_aggregated(&self, station_id: uuid::Uuid, from: chrono::DateTime<chrono::Utc>, to: chrono::DateTime<chrono::Utc>) -> Result<Vec<crate::models::DailyAggregated>>;
+    async fn get_samples(&self, station_id: uuid::Uuid, from: Option<chrono::DateTime<chrono::Utc>>, to: Option<chrono::DateTime<chrono::Utc>>, limit: i64) -> Result<Vec<crate::analysis::Sample>>;
 }
 
 #[async_trait::async_trait]
@@ -140,6 +144,7 @@ pub trait ForecastRepository: Send + Sync {
     async fn get_by_id(&self, id: uuid::Uuid) -> Result<Option<crate::models::Forecast>>;
     async fn list_by_station(&self, station_id: uuid::Uuid, limit: i64, offset: i64) -> Result<(Vec<crate::models::ForecastSummary>, i64)>;
     async fn get_model_metrics(&self, model_name: &str, model_version: &str, station_id: Option<uuid::Uuid>) -> Result<Vec<crate::models::ModelMetrics>>;
+    async fn record_metrics(&self, station_id: uuid::Uuid, model_version: &str, evaluation: &crate::ml::ForecastEvaluation) -> Result<()>;
 }
 
 // ==================== Repository Implementations ====================
@@ -359,60 +364,75 @@ impl TrafficRepo {
 
 #[async_trait::async_trait]
 impl TrafficRepository for TrafficRepo {
+    /// Writes the batch with multi-row inserts in one transaction: either all rows are stored
+    /// or none. A row with an existing (time, station) pair is overwritten.
     async fn ingest_batch(&self, station_id: uuid::Uuid, observations: Vec<crate::models::IngestObservationWithTime>) -> Result<crate::models::IngestResponse> {
-        let mut inserted = 0;
-        let mut failed = 0;
-        let mut errors = Vec::new();
-        
+        let station_id = station_id.to_string();
         let mut tx = self.pool.begin().await?;
-        
-        for obs in observations {
-            let vehicle_types_json = obs.data.vehicle_types
-                .map(|v| serde_json::to_value(v).unwrap_or(serde_json::json!({})))
-                .unwrap_or(serde_json::json!({}));
-            
-            let weather_json = obs.data.weather_data
-                .map(|v| serde_json::to_value(v).unwrap_or(serde_json::json!({})))
-                .unwrap_or(serde_json::json!({}));
-            
-            let result = sqlx::query(r#"
-                INSERT INTO traffic_observations (time, station_id, vehicle_count, avg_speed_kmh, occupancy_percent, vehicle_types, weather_data, quality_score, source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON DUPLICATE KEY UPDATE
-                    vehicle_count = VALUES(vehicle_count),
-                    avg_speed_kmh = VALUES(avg_speed_kmh),
-                    occupancy_percent = VALUES(occupancy_percent),
-                    vehicle_types = VALUES(vehicle_types),
-                    weather_data = VALUES(weather_data),
-                    quality_score = VALUES(quality_score),
-                    source = VALUES(source)
-                "#)
-                .bind(obs.time)
-                .bind(station_id.to_string())
-                .bind(obs.data.vehicle_count)
-                .bind(obs.data.avg_speed_kmh)
-                .bind(obs.data.occupancy_percent)
-                .bind(vehicle_types_json)
-                .bind(weather_json)
-                .bind(obs.data.quality_score.unwrap_or(1.0))
-                .bind(obs.data.source.as_deref().unwrap_or("sensor"))
-            .execute(&mut *tx)
-            .await;
-            
-            match result {
-                Ok(_) => inserted += 1,
-                Err(e) => {
-                    failed += 1;
-                    errors.push(format!("Time {}: {}", obs.time, e));
-                }
-            }
+
+        for chunk in observations.chunks(INSERT_CHUNK_ROWS) {
+            let mut query = QueryBuilder::<MySql>::new(
+                "INSERT INTO traffic_observations (time, station_id, vehicle_count, avg_speed_kmh, occupancy_percent, vehicle_types, weather_data, quality_score, source) ",
+            );
+            query.push_values(chunk, |mut row, obs| {
+                let data = &obs.data;
+                row.push_bind(obs.time)
+                    .push_bind(station_id.as_str())
+                    .push_bind(data.vehicle_count)
+                    .push_bind(data.avg_speed_kmh)
+                    .push_bind(data.occupancy_percent)
+                    .push_bind(data.vehicle_types.as_ref().map_or_else(|| serde_json::json!({}), |v| serde_json::json!(v)))
+                    .push_bind(data.weather_data.as_ref().map_or_else(|| serde_json::json!({}), |v| serde_json::json!(v)))
+                    .push_bind(data.quality_score.unwrap_or(1.0))
+                    .push_bind(data.source.as_deref().unwrap_or("sensor"));
+            });
+            query.push(
+                " ON DUPLICATE KEY UPDATE \
+                 vehicle_count = VALUES(vehicle_count), \
+                 avg_speed_kmh = VALUES(avg_speed_kmh), \
+                 occupancy_percent = VALUES(occupancy_percent), \
+                 vehicle_types = VALUES(vehicle_types), \
+                 weather_data = VALUES(weather_data), \
+                 quality_score = VALUES(quality_score), \
+                 source = VALUES(source)",
+            );
+            query.build().execute(&mut *tx).await?;
         }
-        
+
         tx.commit().await?;
-        
-        Ok(crate::models::IngestResponse { inserted, failed, errors })
+
+        Ok(crate::models::IngestResponse { inserted: observations.len(), failed: 0, errors: Vec::new() })
     }
-    
+
+    async fn get_samples(&self, station_id: uuid::Uuid, from: Option<chrono::DateTime<chrono::Utc>>, to: Option<chrono::DateTime<chrono::Utc>>, limit: i64) -> Result<Vec<crate::analysis::Sample>> {
+        // The newest `limit` rows are taken and then put back in chronological order.
+        let mut query = QueryBuilder::<MySql>::new(
+            "SELECT time, vehicle_count, CAST(avg_speed_kmh AS DOUBLE), CAST(occupancy_percent AS DOUBLE) \
+             FROM traffic_observations WHERE station_id = ",
+        );
+        query.push_bind(station_id.to_string());
+        if let Some(from) = from {
+            query.push(" AND time >= ").push_bind(from);
+        }
+        if let Some(to) = to {
+            query.push(" AND time <= ").push_bind(to);
+        }
+        query.push(" ORDER BY time DESC LIMIT ").push_bind(limit);
+
+        let rows: Vec<(chrono::DateTime<chrono::Utc>, i32, Option<f64>, Option<f64>)> =
+            query.build_query_as().fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .rev()
+            .map(|(time, count, speed_kmh, occupancy_percent)| crate::analysis::Sample {
+                time,
+                vehicle_count: count as f64,
+                speed_kmh,
+                occupancy_percent,
+            })
+            .collect())
+    }
+
     async fn get_station_data(&self, station_id: uuid::Uuid, from: chrono::DateTime<chrono::Utc>, to: chrono::DateTime<chrono::Utc>, limit: Option<i64>) -> Result<Vec<crate::models::TrafficObservation>> {
         let limit = limit.unwrap_or(10000);
         
@@ -511,7 +531,41 @@ impl ForecastRepo {
 
 #[async_trait::async_trait]
 impl ForecastRepository for ForecastRepo {
-    async fn create(&self, forecast: &crate::models::Forecast) -> Result<crate::models::Forecast> {
+    async fn record_metrics(&self, station_id: uuid::Uuid, model_version: &str, evaluation: &crate::ml::ForecastEvaluation) -> Result<()> {
+        let scored: Vec<_> = evaluation.models.iter().filter(|score| score.mae.is_some()).collect();
+        if scored.is_empty() {
+            return Ok(());
+        }
+        // The columns are DECIMAL(10, 4); a percentage error can exceed that near zero traffic.
+        let fits = |value: Option<f64>| value.filter(|v| v.abs() < 999_999.0);
+        let metadata = serde_json::json!({
+            "method": evaluation.method,
+            "folds": evaluation.folds,
+            "step_minutes": evaluation.step_minutes,
+        });
+
+        let mut query = QueryBuilder::<MySql>::new(
+            "INSERT INTO model_metrics (id, model_name, model_version, station_id, evaluation_period_start, evaluation_period_end, mae, rmse, mape, smape, sample_count, metadata) ",
+        );
+        query.push_values(scored, |mut row, score| {
+            row.push_bind(uuid::Uuid::new_v4().to_string())
+                .push_bind(score.model_name.clone())
+                .push_bind(model_version.to_string())
+                .push_bind(station_id.to_string())
+                .push_bind(evaluation.holdout_start)
+                .push_bind(evaluation.holdout_end)
+                .push_bind(fits(score.mae))
+                .push_bind(fits(score.rmse))
+                .push_bind(fits(score.mape))
+                .push_bind(fits(score.smape))
+                .push_bind(score.samples as i32)
+                .push_bind(metadata.clone());
+        });
+        query.build().execute(&self.pool).await?;
+        Ok(())
+    }
+
+async fn create(&self, forecast: &crate::models::Forecast) -> Result<crate::models::Forecast> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(r#"
             INSERT INTO forecasts (id, request_id, station_id, model_name, model_version, forecast_horizon_minutes, input_window_minutes, predictions, metrics, expires_at)

@@ -27,6 +27,9 @@
     --signal: 50 95% 27%;
     --chart-speed: 178 66% 29%;
     --chart-occupancy: 17 75% 38%;
+    /* Two-series charts: this pair stays distinguishable with colour-vision deficiency. */
+    --series-1: #867003;
+    --series-2: #2a78d6;
   }
 
   .dark {
@@ -52,6 +55,8 @@
     --signal: var(--primary);
     --chart-speed: 172 58% 60%;
     --chart-occupancy: 21 92% 68%;
+    --series-1: #a8890a;
+    --series-2: #3987e5;
   }
 }
 

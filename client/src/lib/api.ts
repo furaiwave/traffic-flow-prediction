@@ -1,4 +1,4 @@
-import type { Station,StationListResponse,ForecastRequestRecord } from '../types';
+import type { Station,StationListResponse,ForecastRequestRecord,TrafficAnalysis } from '../types';
 import axios,{ AxiosInstance } from 'axios';
 
 interface CoreTrafficObservation {
@@ -78,6 +78,11 @@ class ApiClient {
       { observations },
     );
     return result.data;
+  }
+
+  async getAnalysis(stationId: string) {
+    const response = await this.client.get<TrafficAnalysis>(`/traffic/data/${encodeURIComponent(stationId)}/analysis`);
+    return response.data;
   }
 
   async getLatestData(stationId: string, count = 100) {

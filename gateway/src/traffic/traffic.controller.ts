@@ -1,4 +1,4 @@
-import { BadRequestException, Param, Controller, Get, Post, Query, Body } from '@nestjs/common';
+import { BadRequestException, Param, ParseUUIDPipe, Controller, Get, Post, Query, Body } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiQuery } from '@nestjs/swagger';
 
 import { TrafficService } from './traffic.service';
@@ -43,6 +43,12 @@ export class TrafficController {
       new Date(to),
       limit,
     );
+  }
+
+  @Get('data/:stationId/analysis')
+  @ApiOperation({ summary: 'Profiles, peak hours and congestion over the whole history of a station' })
+  async getAnalysis(@Param('stationId', ParseUUIDPipe) stationId: string) {
+    return this.trafficService.getAnalysis(stationId);
   }
 
   @Get('data/:stationId/latest')

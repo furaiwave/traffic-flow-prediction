@@ -10,7 +10,7 @@ use uuid::Uuid;
 use validator::Validate;
 use crate::AppState;
 use crate::models::*;
-use crate::error::{AppError, Result};
+use crate::error::Result;
 
 #[derive(Debug, Deserialize)]
 pub struct ForecastListQuery {
@@ -24,18 +24,7 @@ pub async fn create_forecast(
     Json(req): Json<CreateForecastRequest>,
 ) -> Result<(StatusCode, Json<ForecastResponse>)> {
     req.validate()?;
-    
-    // Validate horizon
-    if req.forecast_horizon_minutes > 1440 {
-        return Err(AppError::BadRequest("Forecast horizon cannot exceed 1440 minutes (24 hours)".into()));
-    }
-    
-    if let Some(window) = req.input_window_minutes {
-        if window > 10080 {
-            return Err(AppError::BadRequest("Input window cannot exceed 10080 minutes (7 days)".into()));
-        }
-    }
-    
+
     let response = state.forecast_service.create_forecast(req).await?;
     Ok((StatusCode::CREATED, Json(response)))
 }

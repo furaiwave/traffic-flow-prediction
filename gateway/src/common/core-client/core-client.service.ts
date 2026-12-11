@@ -222,6 +222,14 @@ export class CoreClientService implements OnModuleInit {
     );
   }
 
+  async getAnalysis(stationId: string): Promise<Record<string, any>> {
+    return this.handleRequest(
+      this.httpService.get(`${this.baseUrl}/api/v1/data/station/${stationId}/analysis`, {
+        headers: this.getHeaders(),
+      })
+    );
+  }
+
   async getLatestData(stationId: string, count = 100): Promise<CoreTrafficObservation[]> {
     return this.handleRequest(
       this.httpService.get(`${this.baseUrl}/api/v1/data/station/${stationId}/latest`, {

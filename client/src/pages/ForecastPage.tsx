@@ -4,6 +4,7 @@ import { forecastStatusLabels, modelTypeLabels, modelNameLabels } from '../lib/l
 import { useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useStations,useStation,useModels,useRequestForecast,useForecastRequest } from '../hooks/useQueries';
+import { ModelComparison } from '../components/ModelComparison';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
@@ -169,7 +170,7 @@ export function ForecastPage() {
                       <SelectValue placeholder="Виберіть модель" />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="__auto__">Модель за замовчуванням</SelectItem>
+                      <SelectItem value="__auto__">Автоматично: найточніша модель</SelectItem>
                       {models.map((model) => (
                         <SelectItem key={model.name} value={model.name}>
                           {modelNameLabels[model.name] ?? model.name} ({modelTypeLabels[model.model_type] ?? 'Інший тип моделі'})
@@ -408,6 +409,10 @@ function ForecastResults({
         </CardContent>
       </Card>
 
+      {result?.evaluation && (
+        <ModelComparison evaluation={result.evaluation} usedModel={result.model_name} />
+      )}
+
       {/* Predictions Table */}
       <Card>
         <CardHeader>
@@ -440,7 +445,7 @@ function ForecastResults({
                       )}
                     </TableCell>
                     <TableCell>{pred.avg_speed_kmh?.toLocaleString('uk-UA', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) || '—'}</TableCell>
-                    <TableCell>{pred.occupancy_percent?.toLocaleString('uk-UA', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) || '—'}%</TableCell>
+                    <TableCell>{pred.occupancy_percent != null ? `${pred.occupancy_percent.toLocaleString('uk-UA', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%` : '—'}</TableCell>
                   </TableRow>
                 ))}
               </TableBody>

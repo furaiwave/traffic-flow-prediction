@@ -16,6 +16,10 @@ export const forecastStatusLabels: Readonly<Record<string, string>> = {
 
 export const modelTypeLabels: Readonly<Record<string, string>> = {
   arima: 'ARIMA',
+  sarima: 'Сезонна ARIMA',
+  seasonal_naive: 'Базова модель',
+  moving_average: 'Ковзне середнє',
+  exponential_smoothing: 'Згладжування',
   prophet: 'Prophet',
   lstm: 'LSTM',
   transformer: 'Трансформер',
@@ -28,6 +32,8 @@ export const modelTypeLabels: Readonly<Record<string, string>> = {
 
 export const modelNameLabels: Readonly<Record<string, string>> = {
   arima_v1: 'ARIMA',
+  sarima_v1: 'Сезонна ARIMA',
+  seasonal_naive_v1: 'Сезонний наївний прогноз',
   linear_v1: 'Лінійний тренд',
   moving_avg_v1: 'Ковзне середнє',
   exp_smoothing_v1: 'Експоненційне згладжування',

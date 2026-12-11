@@ -118,6 +118,12 @@ impl MlEngine {
         name == AUTO_MODEL || self.models.contains_key(name)
     }
 
+    /// Point forecast of one model without the backtest. Used for offline experiments.
+    pub fn predict_with(&self, name: &str, series: &TimeSeries, steps: usize) -> Result<Vec<f64>> {
+        let model = self.models.get(name).ok_or_else(|| AppError::ModelNotFound(name.to_string()))?;
+        sanitize(model.forecast(series, steps)?, steps)
+    }
+
     /// Forecasts `horizon_minutes` past the end of `series`.
     ///
     /// With `requested` set to `None` or [`AUTO_MODEL`] all models are backtested and the one with

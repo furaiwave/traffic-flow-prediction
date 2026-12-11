@@ -10,6 +10,7 @@ use uuid::Uuid;
 use chrono::{DateTime, Utc};
 use validator::Validate;
 use crate::AppState;
+use crate::analysis::TrafficAnalysis;
 use crate::models::*;
 use crate::error::{AppError, Result};
 
@@ -53,6 +54,22 @@ pub async fn get_station_data(
     
     let data = state.traffic_service.get_station_data(station_id, from, to, limit).await?;
     Ok(Json(data))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AnalysisQuery {
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+}
+
+/// GET /api/v1/data/station/:station_id/analysis
+pub async fn get_analysis(
+    State(state): State<AppState>,
+    Path(station_id): Path<Uuid>,
+    Query(query): Query<AnalysisQuery>,
+) -> Result<Json<TrafficAnalysis>> {
+    let analysis = state.traffic_service.analyze(station_id, query.from, query.to).await?;
+    Ok(Json(analysis))
 }
 
 /// GET /api/v1/data/station/:station_id/latest

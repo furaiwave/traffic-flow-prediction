@@ -116,6 +116,7 @@ fn create_router(state: AppState) -> Router {
         .route("/api/v1/data/ingest", post(data_ingest::ingest_batch))
         .route("/api/v1/data/station/:station_id", get(data_ingest::get_station_data))
         .route("/api/v1/data/station/:station_id/latest", get(data_ingest::get_latest))
+        .route("/api/v1/data/station/:station_id/analysis", get(data_ingest::get_analysis))
         .route("/api/v1/data/aggregated/hourly", get(data_ingest::get_hourly_aggregated))
         .route("/api/v1/data/aggregated/daily", get(data_ingest::get_daily_aggregated))
         

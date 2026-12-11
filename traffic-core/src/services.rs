@@ -4,12 +4,21 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc, Duration as ChronoDuration};
 use uuid::Uuid;
 use validator::Validate;
-use tracing::info;
+use tracing::{info, warn};
+use crate::analysis::{self, TrafficAnalysis};
 use crate::config::Config;
 use crate::db::{DatabasePool, StationRepository, TrafficRepository, ForecastRepository, StationRepo, TrafficRepo, ForecastRepo};
 use crate::models::*;
 use crate::error::{AppError, Result};
-use crate::ml::{MlEngine, ForecastInput};
+use crate::ml::{MlEngine, MIN_POINTS};
+use crate::timeseries::TimeSeries;
+
+/// History used for a forecast when the request does not say: three weeks, enough to see
+/// both the daily and the weekly cycle.
+const DEFAULT_INPUT_WINDOW_MINUTES: i32 = 21 * 24 * 60;
+const MAX_TRAINING_ROWS: i64 = 50_000;
+const MAX_SERIES_POINTS: usize = 10_000;
+const MAX_ANALYSIS_ROWS: i64 = 200_000;
 
 /// Station management service
 pub struct StationService {
@@ -147,30 +156,41 @@ impl TrafficService {
         self.repo.get_daily_aggregated(station_id, from, to).await
     }
     
-    /// Get training data for ML models
-    pub async fn get_training_data(
+    /// Vehicle counts of the `window_minutes` that end at the station's latest observation,
+    /// so that historical datasets can be forecast as well as live sensors.
+    pub async fn get_series(&self, station_id: Uuid, window_minutes: i32) -> Result<TimeSeries> {
+        let too_little = |available| AppError::InsufficientData { required: MIN_POINTS, available };
+        let latest = self.repo.get_latest(station_id, 1).await?;
+        let to = latest.first().ok_or_else(|| too_little(0))?.time;
+        let from = to - ChronoDuration::minutes(window_minutes as i64);
+
+        let observations = self.repo.get_station_data(station_id, from, to, Some(MAX_TRAINING_ROWS)).await?;
+        let points: Vec<(DateTime<Utc>, f64)> = observations
+            .iter()
+            .rev() // chronological order
+            .map(|o| (o.time, o.vehicle_count as f64))
+            .collect();
+        if points.len() < MIN_POINTS {
+            return Err(too_little(points.len()));
+        }
+
+        TimeSeries::from_observations(&points, MAX_SERIES_POINTS).ok_or_else(|| too_little(points.len()))
+    }
+
+    /// Profiles, peak hours and congestion over a period; the whole history by default.
+    pub async fn analyze(
         &self,
         station_id: Uuid,
-        window_minutes: i32,
-        limit: usize
-    ) -> Result<Vec<f64>> {
-        let to = Utc::now();
-        let from = to - ChronoDuration::minutes(window_minutes as i64);
-        
-        let observations = self.repo.get_station_data(station_id, from, to, Some(limit as i64)).await?;
-        
-        // Extract vehicle_count as time series
-        let values: Vec<f64> = observations
-            .into_iter()
-            .rev() // chronological order
-            .map(|o| o.vehicle_count as f64)
-            .collect();
-        
-        if values.len() < 10 {
-            return Err(AppError::InsufficientData { required: 10, available: values.len() });
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+    ) -> Result<TrafficAnalysis> {
+        self.get_station(station_id).await?;
+        if matches!((from, to), (Some(from), Some(to)) if from >= to) {
+            return Err(AppError::BadRequest("'from' must be before 'to'".into()));
         }
-        
-        Ok(values)
+
+        let samples = self.repo.get_samples(station_id, from, to, MAX_ANALYSIS_ROWS).await?;
+        analysis::analyze(&samples).ok_or(AppError::InsufficientData { required: 1, available: 0 })
     }
 }
 
@@ -213,36 +233,33 @@ impl ForecastService {
         let model_name = req.model_name.unwrap_or_else(|| self.config.ml.default_model.clone());
         let station = self.traffic_service.get_station(req.station_id).await?;
         
-        let input_window = req.input_window_minutes.unwrap_or(60 * 24); // Default 24 hours
-        
-        // Get training data
-        let training_data = self.traffic_service
-            .get_training_data(req.station_id, input_window, 10000)
-            .await?;
-        
-        // Prepare forecast input
-        let input = ForecastInput {
-            station_id: req.station_id,
-            historical_data: training_data,
-            horizon_minutes: req.forecast_horizon_minutes,
-            model_name: model_name.clone(),
-        };
-        
-        // Run inference
-        let output = self.ml_engine.predict(input).await?;
-        
-        // Get station name for response
+        let input_window = req.input_window_minutes.unwrap_or(DEFAULT_INPUT_WINDOW_MINUTES);
+        let series = self.traffic_service.get_series(req.station_id, input_window).await?;
+
+        // Fitting the models is CPU-bound, keep it off the async workers.
+        let engine = self.ml_engine.clone();
+        let horizon = req.forecast_horizon_minutes;
+        let output = tokio::task::spawn_blocking(move || engine.forecast(Some(&model_name), &series, horizon))
+            .await
+            .map_err(|e| AppError::Internal(format!("Forecast task failed: {}", e)))??;
+
+        // With automatic selection this is the model that won, not "auto".
+        let model_name = output.model_name;
         let station_name = Some(station.name);
         let model_version = output.model_version;
-        
+
         // Create forecast record
         let forecast_id = Uuid::new_v4();
         let now = Utc::now();
         let expires_at = now + ChronoDuration::minutes(req.forecast_horizon_minutes as i64 * 2);
         
         let predictions_json = serde_json::to_value(&output.predictions)?;
-        let metrics_json = serde_json::to_value(&output.metrics)?;
-        
+        let mut metrics_json = serde_json::to_value(&output.metrics)?;
+        // The evaluation is stored next to the metrics, in the same JSON column.
+        if let Some(evaluation) = &output.evaluation {
+            metrics_json["evaluation"] = serde_json::to_value(evaluation)?;
+        }
+
         let forecast = Forecast {
             id: forecast_id,
             request_id,
@@ -258,7 +275,14 @@ impl ForecastService {
         };
         
         let saved = self.repo.create(&forecast).await?;
-        
+
+        if let Some(evaluation) = &output.evaluation {
+            // The history of model accuracy is secondary: losing it must not lose the forecast.
+            if let Err(error) = self.repo.record_metrics(req.station_id, &model_version, evaluation).await {
+                warn!("Could not record model metrics: {}", error);
+            }
+        }
+
         Ok(ForecastResponse {
             id: forecast_id,
             station_id: req.station_id,
@@ -269,6 +293,7 @@ impl ForecastService {
             input_window_minutes: input_window,
             predictions: output.predictions,
             metrics: output.metrics,
+            evaluation: output.evaluation,
             created_at: saved.created_at,
         })
     }
@@ -278,8 +303,10 @@ impl ForecastService {
             .ok_or_else(|| AppError::ForecastNotFound(id))?;
         
         let predictions: Vec<ForecastPrediction> = serde_json::from_value(forecast.predictions)?;
+        let evaluation = forecast.metrics.get("evaluation")
+            .and_then(|value| serde_json::from_value(value.clone()).ok());
         let metrics: ForecastMetrics = serde_json::from_value(forecast.metrics).unwrap_or_default();
-        
+
         Ok(ForecastResponse {
             id: forecast.id,
             station_id: forecast.station_id,
@@ -291,6 +318,7 @@ impl ForecastService {
             input_window_minutes: forecast.input_window_minutes,
             predictions,
             metrics,
+            evaluation,
             created_at: forecast.created_at,
         })
     }

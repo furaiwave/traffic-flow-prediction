@@ -202,7 +202,8 @@ pub struct CreateForecastRequest {
     #[validate(range(min = 5, max = 1440))]
     pub forecast_horizon_minutes: i32,
     
-    #[validate(range(min = 10, max = 10080))]
+    /// How much history before the latest observation to train on.
+    #[validate(range(min = 10, max = 129600))]
     pub input_window_minutes: Option<i32>,
 }
 
@@ -227,6 +228,9 @@ pub struct ForecastResponse {
     pub input_window_minutes: i32,
     pub predictions: Vec<ForecastPrediction>,
     pub metrics: ForecastMetrics,
+    /// Comparison of the models on held-out data; absent on forecasts saved by older versions.
+    #[serde(default)]
+    pub evaluation: Option<crate::ml::ForecastEvaluation>,
     pub created_at: DateTime<Utc>,
 }
 

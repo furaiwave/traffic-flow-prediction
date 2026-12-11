@@ -22,7 +22,7 @@ connection_timeout_secs = 5
 
 [ml]
 model_dir = "./models"
-default_model = "arima_v1"
+default_model = "auto"
 inference_batch_size = 32
 use_gpu = false
 model_cache_size = 5

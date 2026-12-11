@@ -217,6 +217,10 @@ export class TrafficService {
     return this.coreClient.getStationData(stationId, from.toISOString(), to.toISOString(), limit);
   }
 
+  async getAnalysis(stationId: string) {
+    return this.coreClient.getAnalysis(stationId);
+  }
+
   async getLatestData(stationId: string, count = 100) {
     return this.coreClient.getLatestData(stationId, count);
   }

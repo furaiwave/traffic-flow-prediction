@@ -1,4 +1,5 @@
 import { roadTypeLabels } from '../lib/labels';
+import { TrafficAnalysisPanel } from '../components/TrafficAnalysisPanel';
 import { useParams,Link } from 'react-router-dom';
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -26,19 +27,18 @@ export function StationDetailPage() {
 
   const [timeRange, setTimeRange] = useState<'1h' | '6h' | '24h' | '7d'>('24h');
 
-  const { from, to } = useMemo(() => {
-    const now = new Date();
-    const ranges = {
-      '1h': new Date(now.getTime() - 60 * 60 * 1000),
-      '6h': new Date(now.getTime() - 6 * 60 * 60 * 1000),
-      '24h': new Date(now.getTime() - 24 * 60 * 60 * 1000),
-      '7d': new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000),
-    };
-    return { from: ranges[timeRange].toISOString(), to: now.toISOString() };
-  }, [timeRange]);
-
-  const stationDataQuery = useStationData(id!, from, to, 1000);
   const latestDataQuery = useLatestData(id!, 50);
+  const latestTime = latestDataQuery.data?.[0]?.time;
+
+  // The period ends at the newest measurement, so that historical datasets are visible too.
+  const { from, to } = useMemo(() => {
+    const end = latestTime ? new Date(latestTime) : new Date();
+    const hours = { '1h': 1, '6h': 6, '24h': 24, '7d': 7 * 24 };
+    const start = new Date(end.getTime() - hours[timeRange] * 60 * 60 * 1000);
+    return { from: start.toISOString(), to: end.toISOString() };
+  }, [timeRange, latestTime]);
+
+  const stationDataQuery = useStationData(id!, from, to, 2100);
   const hourlyQuery = useHourlyAggregated(id!, from, to);
   const dailyQuery = useDailyAggregated(id!, from, to);
 
@@ -65,7 +65,7 @@ export function StationDetailPage() {
     onSuccess: ({ inserted, failed }) => {
       if (failed) toast.error(`Збережено: ${inserted}. Помилок: ${failed}.`);
       else toast.success(`Збережено спостережень: ${inserted}.`);
-      return Promise.all(['stationData', 'latestData', 'hourlyAggregated', 'dailyAggregated']
+      return Promise.all(['stationData', 'latestData', 'hourlyAggregated', 'dailyAggregated', 'analysis']
         .map(key => queryClient.invalidateQueries({ queryKey: [key, id] })));
     },
     onError: (error) => toast.error(getApiErrorMessage(error,
@@ -119,7 +119,7 @@ export function StationDetailPage() {
         <CardHeader><CardTitle>Імпорт вимірювань</CardTitle></CardHeader>
         <CardContent className="space-y-3">
           <p className="text-sm text-muted-foreground">
-            Для прогнозу потрібно щонайменше 10 вимірювань за останні 24 години.
+            Для прогнозу потрібно щонайменше 10 вимірювань; прогноз починається після найновішого з них.
             Завантажте JSON-масив записів із полями <code>time</code> (ISO 8601) і <code>data.vehicle_count</code>.
           </p>
           <input
@@ -185,10 +185,12 @@ export function StationDetailPage() {
       {/* Real-time Status */}
       <Card>
         <CardHeader className="flex flex-row items-center justify-between">
-          <CardTitle>Стан у реальному часі</CardTitle>
+          <CardTitle>Останнє вимірювання</CardTitle>
           <div className="flex items-center gap-2">
             {latestDataQuery.isLoading ? (
               <Skeleton className="h-5 w-20" />
+            ) : latestData && Date.now() - Date.parse(latestData.time) > 60 * 60 * 1000 ? (
+              <Badge variant="secondary">{formatDateTime(latestData.time)}</Badge>
             ) : latestData ? (
               <Badge className="flex items-center gap-1" variant="default">
                 <span className="relative flex h-2 w-2">
@@ -232,6 +234,8 @@ export function StationDetailPage() {
         </CardContent>
       </Card>
 
+      <TrafficAnalysisPanel stationId={station.id} />
+
       {/* Time Range Selector */}
       <div className="flex items-center gap-2">
         <span className="text-sm text-muted-foreground">Період:</span>
@@ -266,7 +270,7 @@ export function StationDetailPage() {
         <TabsContent value="vehicles">
           <TrafficChart
             data={stationDataQuery.data || []}
-            key="vehicle_count"
+            dataKey="vehicle_count"
             label="Транспортні засоби"
             color="hsl(var(--signal))"
             formatValue={(v) => v.toLocaleString('uk-UA')}
@@ -276,7 +280,7 @@ export function StationDetailPage() {
         <TabsContent value="speed">
           <TrafficChart
             data={stationDataQuery.data || []}
-            key="avg_speed_kmh"
+            dataKey="avg_speed_kmh"
             label="Швидкість (км/год)"
             color="hsl(var(--chart-speed))"
             formatValue={(v) => v.toLocaleString('uk-UA', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}
@@ -286,7 +290,7 @@ export function StationDetailPage() {
         <TabsContent value="occupancy">
           <TrafficChart
             data={stationDataQuery.data || []}
-            key="occupancy_percent"
+            dataKey="occupancy_percent"
             label="Зайнятість (%)"
             color="hsl(var(--chart-occupancy))"
             formatValue={(v) => v.toLocaleString('uk-UA', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}
@@ -353,9 +357,9 @@ export function StationDetailPage() {
 }
 
 
-function TrafficChart({ data, key, label, color, formatValue }: {
+function TrafficChart({ data, dataKey, label, color, formatValue }: {
   data: any[];
-  key: string;
+  dataKey: string;
   label: string;
   color: string;
   formatValue: (v: number) => string;
@@ -372,7 +376,7 @@ function TrafficChart({ data, key, label, color, formatValue }: {
 
   const chartData = [...data].reverse().map((d) => ({
     time: new Date(d.time).toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit' }),
-    value: d[key] || 0,
+    value: d[dataKey] || 0,
   }));
 
   return (
@@ -382,7 +386,7 @@ function TrafficChart({ data, key, label, color, formatValue }: {
           <ResponsiveContainer width="100%" height="100%">
             <AreaChart data={chartData} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
               <defs>
-                <linearGradient id={`color-${key}`} x1="0" y1="0" x2="0" y2="1">
+                <linearGradient id={`color-${dataKey}`} x1="0" y1="0" x2="0" y2="1">
                   <stop offset="5%" stopColor={color} stopOpacity={0.3} />
                   <stop offset="95%" stopColor={color} stopOpacity={0} />
                 </linearGradient>
@@ -400,7 +404,7 @@ function TrafficChart({ data, key, label, color, formatValue }: {
                 stroke={color}
                 strokeWidth={2}
                 fillOpacity={1}
-                fill={`url(#color-${key})`}
+                fill={`url(#color-${dataKey})`}
               />
             </AreaChart>
           </ResponsiveContainer>

@@ -125,7 +125,7 @@ impl Default for MlConfig {
     fn default() -> Self {
         Self {
             model_dir: PathBuf::from("./models"),
-            default_model: "arima_v1".into(),
+            default_model: "auto".into(),
             inference_batch_size: 32,
             use_gpu: false,
             model_cache_size: 5,
